@@ -430,29 +430,33 @@ describe('picker affordances', () => {
     assert.equal(bundle.includes("type: 'checkbox', checked"), false, 'a native input is back')
   })
 
-  it('flips a block from where the shift batch opened to where it was released', () => {
-    // The model is one gesture, not two: press Shift, click a row (the batch's
-    // anchor), click another (the far end), and every row between them —
-    // both ends included — is *inverted*. Clicking again while Shift is still
-    // down moves the far end from the same anchor, so an overshot block shrinks
-    // back instead of piling up. Releasing Shift closes the batch, and the next
-    // Shift-click opens a new one wherever it lands.
+  it('paints a shift range with the state of the pressed row', () => {
+    // The model is one gesture: click a row (the anchor), hold Shift, click
+    // another (the far end), and every row from the anchor to the far end —
+    // both ends included — takes the state the far-end press is giving that row.
+    // Clicking again while Shift is still down moves the far end from the same
+    // anchor, so an overshot range shrinks back instead of piling up. Letting go
+    // of Shift closes the range, and the row pressed last becomes the next anchor.
     assert.ok(bundle.includes('function spanOf(a, b)'), 'no span arithmetic')
-    assert.ok(bundle.includes('function flipIds(base, ids)'), 'the block is not inverted')
+    assert.ok(bundle.includes('function applyRange(base, ids, ticked)'), 'the range does not take one state')
+    assert.ok(bundle.includes('const ticked = !base.has(id)'), 'the pressed row does not choose the direction')
     assert.ok(bundle.includes('event.shiftKey'), 'shift is not read')
     // Ctrl is not part of this model: there is no second range to union in.
     assert.equal(bundle.includes('event.ctrlKey'), false, 'ctrl+shift is still wired up')
     // Redraw-not-accumulate: every click recomputes from `base`, the selection
-    // as it stood when the batch opened, so the far end is movable both ways.
+    // as it stood when the range opened, so the far end is movable both ways.
     assert.ok(bundle.includes('const base = state.focus === null ? new Set(selected) : state.base'))
-    assert.ok(bundle.includes('setSelected(flipIds(base, rangeOf(anchor, index)))'))
-    // Letting go of Shift is what ends a batch; without it, the anchor would
+    assert.ok(bundle.includes('setSelected(applyRange(base, ids, ticked))'))
+    // A plain press is also the anchor: press the first row, hold Shift, press
+    // the last — the classic gesture — has to work.
+    assert.ok(bundle.includes('function anchoredSelection(index)'), 'a plain press left no anchor')
+    // Letting go of Shift is what ends a range; without it, the anchor would
     // outlive the gesture and the next Shift-click would extend from it. A fresh
     // Shift *press* also closes one, because releasing the key over the DeepSeek
     // guest delivers that keyup to the guest's page, not to this one.
-    assert.ok(bundle.includes("event.key !== 'Shift'"), 'releasing shift does not close the batch')
-    assert.ok(bundle.includes('event.repeat === true'), 'a held shift would restart the batch')
-    // A batch is resolved over the rows the picker holds, not the mounted slice,
+    assert.ok(bundle.includes("event.key !== 'Shift'"), 'releasing shift does not close the range')
+    assert.ok(bundle.includes('event.repeat === true'), 'a held shift would restart the range')
+    // A range is resolved over the rows the picker holds, not the mounted slice,
     // so extending after 全选 cannot leave ticks behind that the reader cannot see.
     assert.ok(bundle.includes('const span = spanOf(from, to)'))
   })

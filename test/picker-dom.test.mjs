@@ -328,28 +328,29 @@ function rowAt(document, index) {
   return node
 }
 
-test('a shift batch flips every row between its anchor and the far end, both included', { skip }, async () => {
+test('a shift range paints every row from the anchor to the far end, both included', { skip }, async () => {
   const { document, act, click, pressShift, releaseShift, root, openPicker } = await harness()
   try {
     await openPicker()
     const indices = [...document.querySelectorAll('.dswc-row')].map((node) => Number(node.getAttribute('data-index')))
-    assert.ok(indices.length >= 4, 'the fixture is too short for a block')
+    assert.ok(indices.length >= 4, 'the fixture is too short for a range')
     const [a, b, c, d] = indices.slice(-4)
 
-    // Open a batch on the first of the four and take it to the third: the two
-    // ends are flipped too, which is what "含两端" means.
+    // The classic gesture: press the first row normally, hold Shift, press the
+    // third. The anchor is b, the far end d, and b..d all become ticked.
+    await click(rowAt(document, b))
+    assert.deepEqual(ticked(document), [b], 'a plain press should tick exactly that row')
     await pressShift()
-    await click(rowAt(document, b), { shiftKey: true })
     await click(rowAt(document, d), { shiftKey: true })
-    assert.deepEqual(ticked(document), [b, c, d], 'the block skipped one of its ends')
+    assert.deepEqual(ticked(document), [b, c, d], 'the range skipped one of its ends')
 
     // Still holding Shift, click nearer the anchor: the far end moves back and
-    // the block shrinks. It must not accumulate.
+    // the range shrinks; d returns to the state it had when the range opened.
     await click(rowAt(document, c), { shiftKey: true })
     assert.deepEqual(ticked(document), [b, c], 'a second shift-click accumulated instead of redrawing')
 
-    // Letting go of Shift is what starts a new batch; the next Shift-click's
-    // anchor is where it lands, not the old one.
+    // Letting go of Shift starts a new batch from the row pressed last; a new
+    // Shift-click over the first row is measured from c, not from the old anchor.
     await releaseShift()
     await pressShift()
     await click(rowAt(document, a), { shiftKey: true })
@@ -360,33 +361,35 @@ test('a shift batch flips every row between its anchor and the far end, both inc
   }
 })
 
-test('a shift batch inverts rows that were already ticked', { skip }, async () => {
+test('a shift range gives a mixed span one state instead of flipping each row', { skip }, async () => {
   const { document, act, click, pressShift, releaseShift, root, openPicker } = await harness()
   try {
     await openPicker()
     const indices = [...document.querySelectorAll('.dswc-row')].map((node) => Number(node.getAttribute('data-index')))
+    assert.ok(indices.length >= 4, 'the fixture is too short for a range')
     const [a, b, c, d] = indices.slice(-4)
 
-    // Tick one row inside the block the ordinary way, then run a batch over it.
+    // Tick c by itself first, then press b (which ticks it and becomes the
+    // anchor) and Shift-press d: d was unticked when the range opened, so the
+    // whole b..d span is ticked — c must not be flipped back off.
     await click(rowAt(document, c))
     assert.deepEqual(ticked(document), [c])
-
+    await click(rowAt(document, b))
+    assert.deepEqual(ticked(document), [b, c])
     await pressShift()
-    await click(rowAt(document, b), { shiftKey: true })
     await click(rowAt(document, d), { shiftKey: true })
-    // c was ticked, so the block took it off; b and d were not, so it put them on.
-    assert.deepEqual(ticked(document), [b, d], 'the batch added the span instead of inverting it')
+    assert.deepEqual(ticked(document), [b, c, d], 'a mixed span was flipped row by row instead of made uniform')
 
-    // A batch over a block that was ticked by hand clears what it covers and
-    // leaves rows outside it alone.
+    // And the other direction: press a ticked row to untick it (c becomes the
+    // anchor), then Shift-press b, which was ticked when this range opened, so
+    // b..c are cleared and d keeps its tick.
     await releaseShift()
-    await click(rowAt(document, a))
-    assert.deepEqual(ticked(document), [a, b, d])
+    await click(rowAt(document, c))
+    assert.deepEqual(ticked(document), [b, d])
     await pressShift()
-    await click(rowAt(document, a), { shiftKey: true })
     await click(rowAt(document, b), { shiftKey: true })
     await releaseShift()
-    assert.deepEqual(ticked(document), [d], 'a batch over a block ticked by hand left rows behind')
+    assert.deepEqual(ticked(document), [d], 'the range did not clear what it covered')
   } finally {
     await act(async () => { root.unmount() })
   }
