@@ -36,7 +36,10 @@ function loadClient() {
 }
 
 const client = loadClient()
-const { spanOf, spanIds, applyRange, groupTurns, fieldIds, turnIds, fieldsFor, sameFields, oneLine, TURN_PRESETS } = client.__internals
+const {
+  spanOf, spanIds, applyRange, groupTurns, fieldIds, turnIds, idsForFields, retargetSelection,
+  fieldsFor, sameFields, oneLine, TURN_PRESETS,
+} = client.__internals
 
 test('a range is the same span whichever end is clicked first', () => {
   assert.deepEqual(spanOf(2, 6), [2, 6])
@@ -138,6 +141,40 @@ test('the presets are ordered as sets, and equality is order-independent', () =>
   assert.deepEqual(TURN_PRESETS.full, ['input', 'final', 'process', 'detail'])
   assert.equal(sameFields(['final', 'input'], ['input', 'final']), true)
   assert.equal(sameFields(['input'], ['input', 'final']), false)
+})
+
+test('a set of kinds resolves to exactly the rows of those kinds, in log order', () => {
+  const rows = [
+    { id: '1:0', kind: 'user', turn: 1, text: 'ask' },
+    { id: '2:0', kind: 'assistant', turn: 1, text: 'thinking' },
+    { id: '3:0', kind: 'assistant', turn: 1, text: 'the answer' },
+    { id: '4:0', kind: 'tool-call', turn: 1, text: 'grep' },
+    { id: '5:0', kind: 'assistant', turn: 1, text: 'done' },
+  ]
+  const [turn] = groupTurns(rows)
+  // The last assistant row is the final output by position, not by kind, so a
+  // set that asks for `process` and one that asks for `final` may not overlap.
+  assert.deepEqual(idsForFields(turn, TURN_PRESETS.full), turnIds(turn))
+  assert.deepEqual(idsForFields(turn, ['input', 'final']), ['1:0', '5:0'])
+  assert.deepEqual(idsForFields(turn, ['process']), ['2:0', '3:0'])
+  assert.deepEqual(idsForFields(turn, ['detail']), ['4:0'])
+})
+
+test('changing the default replaces a turn\'s rows rather than adding to them', () => {
+  const rows = [
+    { id: '1:0', kind: 'user', turn: 1, text: 'ask' },
+    { id: '2:0', kind: 'assistant', turn: 1, text: 'thinking' },
+    { id: '3:0', kind: 'assistant', turn: 1, text: 'the answer' },
+    { id: '9:0', kind: 'user', turn: 2, text: 'next' },
+  ]
+  const [turn] = groupTurns(rows)
+  const base = applyRange(new Set(['9:0']), turnIds(turn), true)
+  const minimal = retargetSelection(base, turn, TURN_PRESETS.minimal)
+  assert.deepEqual([...minimal].sort(), ['1:0', '3:0', '9:0'])
+  const full = retargetSelection(minimal, turn, TURN_PRESETS.full)
+  assert.deepEqual([...full].sort(), ['1:0', '2:0', '3:0', '9:0'])
+  // The base handed in is untouched — every turn retargets from the same base.
+  assert.deepEqual([...base].sort(), ['1:0', '2:0', '3:0', '9:0'])
 })
 
 test('a turn header takes one clipped line', () => {
