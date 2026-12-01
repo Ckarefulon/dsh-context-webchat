@@ -128,10 +128,12 @@ That backup is your configuration, not the plugin, so keep it.
    - **「轮次」** groups the session into turns — one per human message. A turn has
      **two independent controls**: a tick at its head that takes **the whole
      turn** in one click, and the four kind boxes (**用户输入**, **最终输出**,
-     **过程对话**, **详细内容**) that narrow it to those kinds. The caret folds
-     the turn open to the rows it holds, where they can still be ticked one at a
-     time; a turn whose selection disagrees with a kind box reports that box as
-     half-filled rather than lying about it. Folding a turn never ticks it.
+     **过程对话**, **详细内容**) that narrow it to those kinds. The same four
+     boxes sit on the strip above the list and set the default for every turn
+     nobody has edited. The caret folds the turn open to the rows it holds, where
+     they can still be ticked one at a time; a turn whose selection disagrees with
+     a kind box reports that box as half-filled rather than lying about it.
+     Folding a turn never ticks it.
 
    Both views tick the **same** selection, so switching views never changes what
    is about to be sent. The list holds your turns, the assistant's replies,
@@ -165,16 +167,16 @@ The four turn kinds are:
 | **过程对话** | The turn's *other* assistant replies, plus the questions asked and the todo list. |
 | **详细内容** | Thinking, tool calls and results, commands, compaction summaries — by far the largest. |
 
-「默认选择」 on the view strip sets which kinds every turn contributes, starting
-at **标准** (the first three). It is remembered between launches, and it is the
-*only* source of truth: a turn you have not touched reads it directly, so changing
-it moves every one of those turns at once. A turn you ticked by hand keeps its own
-choice and is left alone — which is why there is no 「应用到全部」 button to press.
+The four kind boxes on the turn view's strip set which kinds every turn
+contributes, starting at **标准** (the first three). They are remembered between
+launches, and they are the *only* source of truth: a turn you have not touched
+follows them, and changing one of the boxes ticks or unticks those rows in every
+such turn at once — not just the wording. A turn you ticked by hand keeps its own
+choice and is left alone, which is why there is no 「应用到全部」 button.
 
-Two presets worth knowing: **最小** (your input and the final output, the least
-text that still reads as a conversation) and **全量** (everything, including the
-machinery). 详细内容 is the one that costs megabytes, so it is also the one the
-plugin does not fetch until a turn actually asks for it.
+详细内容 is the one that costs megabytes, so it is also the one the plugin does
+not fetch until a turn actually asks for it; ticking it in the strip keeps the box
+ticked through that fetch, and the rows are ticked when they arrive.
 
 The whole-turn tick and the four boxes are independent by design: ticking a turn
 covers every row it carries and marks the kinds the fetched set actually holds,
