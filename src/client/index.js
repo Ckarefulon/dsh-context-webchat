@@ -3662,24 +3662,26 @@ window.__ModuleLoader__.load({
 						format(t('picker.selected'), { count: chosen.length }))
 					: null,
 				h('span', { key: 'gap', className: 'dswc-gap' }),
-				h('button', {
-					key: 'send',
-					type: 'button',
-					className: pickerOpen ? 'dswc-button' : 'dswc-button dswc-primary',
-					onClick: () => {
-						if (provider === undefined) {
-							setProviderOpen(true)
-							return
-						}
-						setPickerOpen((open) => !open)
-						if (pickerOpen) return
-						// Every open starts a fresh range history; a range left over
-						// from the last visit would act on rows that may have moved.
-						selRef.current = emptySelection()
-					},
-				}, provider === undefined
-					? t('provider.choose')
-					: (pickerOpen ? t('action.back') : t('action.send'))),
+				providerOpen
+					? null
+					: h('button', {
+						key: 'send',
+						type: 'button',
+						className: pickerOpen ? 'dswc-button' : 'dswc-button dswc-primary',
+						onClick: () => {
+							if (provider === undefined) {
+								setProviderOpen(true)
+								return
+							}
+							setPickerOpen((open) => !open)
+							if (pickerOpen) return
+							// Every open starts a fresh range history; a range left over
+							// from the last visit would act on rows that may have moved.
+							selRef.current = emptySelection()
+						},
+					}, provider === undefined
+						? t('provider.choose')
+						: (pickerOpen ? t('action.back') : t('action.send'))),
 				h('button', {
 					key: 'reload',
 					type: 'button',
