@@ -218,6 +218,7 @@ describe('registrations', () => {
     const found = applied().find((entry) => entry.kind === 'locale.register')
     assert.notEqual(found, undefined)
     assert.equal(found.ns, manifest.name)
+    assert.equal(found.dictionaries.zh['type.label'], '上下文询问')
     assert.ok(found.dictionaries.zh['type.label'])
     assert.ok(found.dictionaries.en['type.label'])
   })
