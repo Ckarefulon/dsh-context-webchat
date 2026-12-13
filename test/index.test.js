@@ -40,7 +40,7 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)))
 let sandbox = ''
 
 before(() => {
-  sandbox = mkdtempSync(join(tmpdir(), 'dsh-deepseek-webchat-'))
+  sandbox = mkdtempSync(join(tmpdir(), 'dsh-context-webchat-'))
   setStateDir(sandbox)
 })
 

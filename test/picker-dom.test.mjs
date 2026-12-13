@@ -40,7 +40,7 @@ const advanced = JSON.parse(readFileSync(join(here, 'fixtures', 'real-advanced.j
  * Boot jsdom, the bundle and a fake host, then hand back the tools to drive it.
  * @returns `{ document, window, React, act, click, open }`.
  */
-async function harness() {
+async function harness({ provider = 'deepseek' } = {}) {
   const { JSDOM } = await import('file://' + join(TOOLS, 'jsdom', 'lib', 'api.js').replaceAll('\\', '/'))
   const React = (await import('file://' + join(TOOLS, 'react', 'index.js').replaceAll('\\', '/'))).default
   const { createRoot } = await import('file://' + join(TOOLS, 'react-dom', 'client.js').replaceAll('\\', '/'))
@@ -77,7 +77,7 @@ async function harness() {
     executeJavaScript: () => Promise.resolve(''), focus: () => {},
   }
   const storage = window.localStorage
-  storage.setItem('dsh-context-webchat.provider', 'deepseek')
+  if (provider !== null) storage.setItem('dsh-context-webchat.provider', provider)
   const source = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
   let registered
   const fakeWindow = {
@@ -188,6 +188,26 @@ test('the picker draws rows and a view strip', { skip }, async () => {
     await openPicker()
     assert.ok(document.querySelectorAll('.dswc-row').length > 0, 'no rows were drawn')
     assert.ok(document.querySelector('.dswc-viewBar') !== null, 'no view strip')
+  } finally {
+    await act(async () => { root.unmount() })
+  }
+})
+
+test('a first run shows the site chooser, and choosing a site opens the quote list', { skip }, async () => {
+  const { document, click, act, root } = await harness({ provider: null })
+  try {
+    assert.ok(document.querySelector('.dswc-providerPanel') !== null, 'first run must offer the site chooser')
+    assert.equal(document.querySelectorAll('.dswc-providerGroup').length, 2, 'the two groups are missing')
+    const deepseek = [...document.querySelectorAll('.dswc-providerRow')]
+      .find((node) => node.textContent.includes('DeepSeek'))
+    assert.ok(deepseek !== undefined, 'DeepSeek is not listed')
+    assert.match(deepseek.textContent, /provider\.bad/, 'DeepSeek must wear its warning')
+    const pick = [...document.querySelectorAll('.dswc-providerPick')]
+      .find((node) => node.textContent.includes('智谱清言'))
+    assert.ok(pick !== undefined, 'the first domestic site is missing')
+    await click(pick)
+    assert.equal(document.querySelector('.dswc-providerPanel'), null, 'the chooser stayed open')
+    assert.ok(document.querySelector('.dswc-picker') !== null, 'the quote list did not open')
   } finally {
     await act(async () => { root.unmount() })
   }
