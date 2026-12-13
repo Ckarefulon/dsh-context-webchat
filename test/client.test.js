@@ -514,7 +514,7 @@ describe('following the DSH Session', () => {
     // depend on the session alone.
     // Anchor on the call site, not on the function name: the definition is a
     // separate occurrence and would otherwise be counted as a second effect.
-    const at = bundle.indexOf('await focusSession(sessionId)')
+    const at = bundle.indexOf('await focusSession(sessionId')
     assert.ok(at > -1)
     // Walk back to the effect that owns this call, then forward to its deps.
     const start = bundle.lastIndexOf('React.useEffect(', at)
@@ -538,8 +538,8 @@ describe('following the DSH Session', () => {
   })
 
   it('reaches a bound conversation from anywhere else', () => {
-    // Including DeepSeek's root, which does not always redirect into one.
-    assert.ok(bundle.includes('navigate(conversationUrl(bound))'))
+    // Including a site's root, which does not always redirect into a conversation.
+    assert.ok(bundle.includes('navigate(conversationUrl(provider, bound))'))
   })
 })
 
@@ -589,7 +589,7 @@ describe('desktop guest channel', () => {
     assert.ok(boundCheck > -1 && adoptCheck > -1, 'both branches must exist')
     assert.ok(boundCheck < adoptCheck, 'the existing binding must be honoured first')
     assert.ok(
-      /if \(currentId !== bound\) navigate\(conversationUrl\(bound\)\)/.test(body),
+      /if \(currentRef !== bound\) navigate\(conversationUrl\(provider, bound\)\)/.test(body),
       'a bound Session must be navigated back to its conversation',
     )
   })
@@ -822,21 +822,109 @@ describe('desktop guest channel', () => {
     )
   })
 
-  it('confines the login snapshot to the DeepSeek origin', () => {
+  it('confines each login snapshot to its provider origin', () => {
     // The guest starts on about:blank#<lease>, where localStorage throws and
     // document.cookie is empty. Saving that would erase the real snapshot, so
-    // both directions must be origin-guarded.
-    assert.ok(bundle.includes('function onDeepSeekOrigin'))
-    assert.ok(bundle.includes("new URL(element.getURL()).hostname === 'chat.deepseek.com'"))
+    // both directions must be origin-guarded against the provider's own hosts.
+    assert.ok(bundle.includes('function onProviderOrigin'))
+    assert.ok(bundle.includes('return provider.hosts.includes(new URL(element.getURL()).hostname)'))
     // Save is refused off-origin.
     assert.match(
       bundle,
-      /async function saveGuestSession[\s\S]{0,400}?if \(!onDeepSeekOrigin\(guest\.element\)\) return/,
+      /async function saveGuestSession[\s\S]{0,600}?if \(!onProviderOrigin\(guest\.element, provider\)\) return/,
     )
     // Restore is deferred, not consumed, off-origin.
     assert.match(
       bundle,
-      /if \(record\.storageState !== 'pending'\) return\s*\n\s*if \(!onDeepSeekOrigin\(element\)\) return/,
+      /if \(record\.storageState !== 'pending'\) return\s*\n\s*if \(!onProviderOrigin\(element, provider\)\) return/,
     )
+  })
+})
+
+describe('provider registry', () => {
+  const internals = loadBundle().exports.__internals
+
+  it('has more than one site, and none of them is a hidden default', () => {
+    const ids = internals.PROVIDERS.map((provider) => provider.id)
+    assert.ok(ids.length >= 12, 'the whole point is more than DeepSeek')
+    assert.equal(new Set(ids).size, ids.length, 'provider ids must be unique')
+    // A fresh install starts with a domestic site, and never with DeepSeek:
+    // DeepSeek's web app is the one users report bans on.
+    assert.equal(internals.providersInGroup({ order: ids }, 'cn')[0].id, 'glm-cn')
+  })
+
+  it('marks DeepSeek as not recommended, with a reason', () => {
+    const deepseek = internals.providerById('deepseek')
+    assert.equal(deepseek.caution, 'bad')
+    assert.match(deepseek.name, /DeepSeek/)
+    // The reason is user-facing copy, not just a badge.
+    const bundleText = bundle
+    assert.match(bundleText, /账号封禁风险|account bans/)
+  })
+
+  it('recognises each provider’s own conversation URL and nothing else', () => {
+    const cases = [
+      ['deepseek', 'https://chat.deepseek.com/a/chat/s/abc', true],
+      ['glm-cn', 'https://chatglm.cn/chat/agent/abc', true],
+      ['glm-cn', 'https://chatglm.cn/main/detail/abc', true],
+      ['qwen-cn', 'https://www.qianwen.com/qianwen/?sessionId=abc', true],
+      ['qwen-intl', 'https://chat.qwen.ai/c/abc', true],
+      ['glm-intl', 'https://chat.z.ai/c/abc', true],
+      ['kimi', 'https://www.kimi.com/chat/abc', true],
+      ['doubao', 'https://www.doubao.com/chat/abc', true],
+      ['yuanbao', 'https://yuanbao.tencent.com/chat/abc', true],
+      ['chatgpt', 'https://chatgpt.com/c/abc', true],
+      ['claude', 'https://claude.ai/chat/abc', true],
+      ['gemini', 'https://gemini.google.com/app/abc', true],
+      ['grok', 'https://grok.com/chat/abc', true],
+      ['deepseek', 'https://chat.deepseek.com/', false],
+      ['deepseek', 'https://chatglm.cn/chat/agent/abc', false],
+      ['glm-cn', 'https://chatglm.cn/', false],
+    ]
+    for (const [id, url, expected] of cases) {
+      const provider = internals.providerById(id)
+      const ref = internals.conversationRefOf(provider, url)
+      assert.equal(ref !== undefined, expected, `${id} ${url}`)
+      if (expected) assert.equal(ref, url)
+    }
+  })
+
+  it('restores a stored URL, and a legacy bare DeepSeek id', () => {
+    const deepseek = internals.providerById('deepseek')
+    assert.equal(
+      internals.conversationUrl(deepseek, 'https://chat.deepseek.com/a/chat/s/abc'),
+      'https://chat.deepseek.com/a/chat/s/abc',
+    )
+    assert.equal(
+      internals.conversationUrl(deepseek, 'abc-123'),
+      'https://chat.deepseek.com/a/chat/s/abc-123',
+    )
+    // A root-relative reference is resolved against the site.
+    assert.equal(
+      internals.conversationUrl(deepseek, '/a/chat/s/abc'),
+      'https://chat.deepseek.com/a/chat/s/abc',
+    )
+  })
+
+  it('puts each site’s own composer selector first', () => {
+    assert.match(internals.composerPickScript(internals.providerById('deepseek')), /ds-textarea__textarea/)
+    assert.match(internals.composerPickScript(internals.providerById('chatgpt')), /prompt-textarea/)
+    assert.match(internals.composerPickScript(internals.providerById('gemini')), /ql-editor/)
+    // Every provider has a generic fallback, so a redesign degrades instead of
+    // silently losing the composer entirely.
+    for (const provider of internals.PROVIDERS) {
+      assert.ok(provider.composer.length > 0)
+      assert.ok(provider.composer.some((selector) => /textarea|contenteditable/.test(selector)))
+    }
+  })
+
+  it('sorts a group by the user’s order, including an old order without new sites', () => {
+    const prefs = { order: ['deepseek', 'glm-cn'] }
+    const group = internals.providersInGroup(prefs, 'cn').map((provider) => provider.id)
+    assert.equal(group[0], 'deepseek')
+    assert.equal(group[1], 'glm-cn')
+    // New providers missing from a stored order are still listed, after it.
+    assert.ok(group.includes('kimi'))
+    assert.ok(group.length >= 6)
   })
 })

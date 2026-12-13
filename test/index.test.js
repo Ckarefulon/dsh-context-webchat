@@ -11,11 +11,8 @@ import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
-  AGENT_ID,
   canonicalSessionId,
   contentText,
-  deepseekConversationUrl,
-  deepseekSessionIdOf,
   deleteBinding,
   describeToolCall,
   extractMessages,
@@ -24,11 +21,16 @@ import {
   isHumanUserMessage,
   isQuestionReply,
   loadGuestSession,
+  normalizeBindings,
   questionsOf,
   readBinding,
   readBindings,
+  readBindingsOf,
+  safeProviderId,
   saveGuestSession,
+  sessionFile,
   setStateDir,
+  stateDir,
   toolCallBlocks,
   writeBinding,
 } from '../src/index.js'
@@ -46,40 +48,32 @@ after(() => {
   rmSync(sandbox, { recursive: true, force: true })
 })
 
-describe('conversation urls', () => {
-  it('builds the /a/<agent>/s/<id> route DeepSeek itself uses', () => {
-    assert.equal(
-      deepseekConversationUrl('abc-123'),
-      `https://chat.deepseek.com/a/${AGENT_ID}/s/abc-123`,
-    )
+describe('provider namespacing', () => {
+  it('normalises a provider id for file and route use', () => {
+    assert.equal(safeProviderId('glm-cn'), 'glm-cn')
+    assert.equal(safeProviderId('  GLM-CN '), 'glm-cn')
+    assert.equal(safeProviderId('qwen-intl'), 'qwen-intl')
+    assert.equal(safeProviderId('../../etc'), '')
+    assert.equal(safeProviderId(''), '')
+    assert.equal(safeProviderId(undefined), '')
   })
 
-  it('escapes a conversation id', () => {
-    assert.equal(
-      deepseekConversationUrl('a/b'),
-      `https://chat.deepseek.com/a/${AGENT_ID}/s/a%2Fb`,
-    )
+  it('gives every provider its own session file under the renamed state dir', () => {
+    assert.equal(stateDir(), sandbox)
+    assert.equal(sessionFile('deepseek'), join(sandbox, 'sessions', 'deepseek.json'))
+    assert.equal(sessionFile('glm-cn'), join(sandbox, 'sessions', 'glm-cn.json'))
+    assert.equal(sessionFile('nope/../x'), join(sandbox, 'sessions', 'deepseek.json'))
   })
 
-  it('reads the conversation id back out', () => {
-    assert.equal(
-      deepseekSessionIdOf(`https://chat.deepseek.com/a/${AGENT_ID}/s/abc-123`),
-      'abc-123',
+  it('reads version-1 bindings as DeepSeek ones', () => {
+    assert.deepEqual(
+      normalizeBindings({ version: 1, bindings: { s1: 'ds-1' } }),
+      { s1: { deepseek: 'ds-1' } },
     )
-    assert.equal(
-      deepseekSessionIdOf(`https://chat.deepseek.com/a/${AGENT_ID}/s/abc-123?x=1`),
-      'abc-123',
+    assert.deepEqual(
+      normalizeBindings({ version: 2, bindings: { s1: { 'glm-cn': 'https://chatglm.cn/chat/a/b' } } }),
+      { s1: { 'glm-cn': 'https://chatglm.cn/chat/a/b' } },
     )
-  })
-
-  it('ignores the root, other agents and other hosts', () => {
-    assert.equal(deepseekSessionIdOf('https://chat.deepseek.com/'), undefined)
-    assert.equal(deepseekSessionIdOf('https://chat.deepseek.com/a/chat'), undefined)
-    assert.equal(deepseekSessionIdOf('https://chat.deepseek.com/sign_in'), undefined)
-    assert.equal(deepseekSessionIdOf('https://evil.example/a/chat/s/x'), undefined)
-    assert.equal(deepseekSessionIdOf('not a url'), undefined)
-    assert.equal(deepseekSessionIdOf(''), undefined)
-    assert.equal(deepseekSessionIdOf(undefined), undefined)
   })
 })
 
@@ -382,6 +376,22 @@ describe('bindings', () => {
     assert.equal(readBinding('thief'), undefined)
     assert.equal(readBinding('owner'), 'ds-owned')
     assert.equal(findOwner('ds-owned'), 'owner')
+  })
+
+  it('keeps one conversation per provider for the same Session', () => {
+    const ds = 'https://chat.deepseek.com/a/chat/s/ds-multi'
+    const glm = 'https://chatglm.cn/chat/agent/glm-multi'
+    assert.equal(writeBinding('multi', 'deepseek', ds), true)
+    assert.equal(writeBinding('multi', 'glm-cn', glm), true)
+    assert.equal(readBinding('multi', 'deepseek'), ds)
+    assert.equal(readBinding('multi', 'glm-cn'), glm)
+    assert.deepEqual(readBindingsOf('multi'), { deepseek: ds, 'glm-cn': glm })
+    assert.equal(findOwner('deepseek', ds), 'multi')
+    assert.equal(findOwner('glm-cn', glm), 'multi')
+    // One provider can be forgotten without touching the other.
+    assert.equal(deleteBinding('multi', 'deepseek'), true)
+    assert.equal(readBinding('multi', 'deepseek'), undefined)
+    assert.equal(readBinding('multi', 'glm-cn'), glm)
   })
 })
 

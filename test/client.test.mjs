@@ -31,7 +31,7 @@ function loadClient() {
   // eslint-disable-next-line no-new-func
   const run = new Function('window', 'navigator', 'document', 'localStorage', source)
   run(window, { language: 'zh-CN' }, { querySelector: () => null }, undefined)
-  assert.equal(registered.id, 'dsh-deepseek-webchat')
+  assert.equal(registered.id, 'dsh-context-webchat')
   return registered.factory(require)
 }
 

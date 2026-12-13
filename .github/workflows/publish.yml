@@ -1,4 +1,4 @@
-# Publish dsh-deepseek-webchat to npm, automatically.
+# Publish dsh-context-webchat to npm, automatically.
 #
 # Push to main and the package goes out — but only when package.json's
 # `version` is one the registry does not already have. That gate is the whole
@@ -21,7 +21,7 @@
 # already names the registry, so npm resolves it without any .npmrc at all.
 #
 # Requires a one-time setup on npmjs.com, once per package (Settings -> Trusted
-# Publisher): repository Ckarefulon/dsh-deepseek-webchat, workflow `publish.yml`,
+# Publisher): repository Ckarefulon/dsh-context-webchat, workflow `publish.yml`,
 # environment blank. The workflow filename must match exactly, because npm ties
 # the grant to it.
 name: Publish

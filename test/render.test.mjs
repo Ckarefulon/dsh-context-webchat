@@ -102,7 +102,7 @@ function install(plugin) {
     sidebarRight: { openTabIn: () => {} },
   }
   plugin.apply(ctx)
-  return { registered, body: registered.components['dsh-deepseek-webchat'] }
+  return { registered, body: registered.components['dsh-context-webchat'] }
 }
 
 // Loading the bundle is itself a React operation — its registration path calls
@@ -119,13 +119,13 @@ const { registered, body } = loaded
 
 test('apply registers the tab and the body, and nothing in the header', { skip }, () => {
   assert.equal(typeof body, 'function')
-  assert.equal(registered.tab.kind, 'deepseek-webchat')
+  assert.equal(registered.tab.kind, 'context-webchat')
   assert.equal(registered.tab.keepMounted, true)
-  assert.equal(typeof registered.components['dsh-deepseek-webchat'], 'function')
+  assert.equal(typeof registered.components['dsh-context-webchat'], 'function')
   // The header utilities contribution was removed on purpose; the guide door is
   // what opens the tab now.
   assert.equal(
-    Object.keys(registered.components).includes('deepseek-webchat'),
+    Object.keys(registered.components).includes('context-webchat'),
     false,
     'a header icon came back',
   )
@@ -144,12 +144,9 @@ test('the body renders the "no browser channel" notice rather than throwing', { 
   assert.match(html, /status\.nobridge/)
 })
 
-test('with the picker closed the body is the page, not the picker', { skip }, () => {
-  // The regression 0.6.0 shipped: the `!pickerOpen` branch — and with it the
-  // `.dswc-host` rectangle the guest is parked on — was dropped from the render,
-  // so the panel showed the quote picker's empty shell in the page view and the
-  // DeepSeek page was never placed. The host element must be there, and the
-  // picker must not.
+test('the body opens on the quote interface, with the site chooser first', { skip }, () => {
+  // The product default: the tab opens on the quote picker, and a first run
+  // shows the provider chooser there instead of a web page.
   const previous = globalThis.dshDesktop
   globalThis.dshDesktop = { protocolVersion: 1, browser: { acquire: () => ({}) } }
   try {
@@ -158,9 +155,9 @@ test('with the picker closed the body is the page, not the picker', { skip }, ()
       t: (key) => key,
       useTabInfo: () => ({ tab: { sessionId: 's1', visible: true } }),
     }))
-    assert.match(html, /dswc-host/, 'the page view has no rectangle to park the guest on')
+    assert.match(html, /dswc-providerPanel/, 'the first run must offer the site chooser')
     assert.match(html, /dswc-toolbar/)
-    assert.equal(/dswc-picker/.test(html), false, 'the picker is rendering in the page view')
+    assert.equal(/dswc-host/.test(html), false, 'the page view is not the default')
   } finally {
     globalThis.dshDesktop = previous
   }

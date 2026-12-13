@@ -727,8 +727,10 @@ export function normalizeBindings(raw) {
 export function readBindings() {
   let file = bindingsFile()
   if (!existsSync(file)) {
-    const legacy = join(legacyStateDir(), 'bindings.json')
-    if (existsSync(legacy)) file = legacy
+    // Migration is for real installs only; a test that overrides the state dir
+    // must never read the developer's own profile data.
+    const legacy = stateDirOverride === null ? join(legacyStateDir(), 'bindings.json') : ''
+    if (legacy !== '' && existsSync(legacy)) file = legacy
     else return {}
   }
   return normalizeBindings(readJsonFile(file))
@@ -771,6 +773,12 @@ export function readBindingsOf(dshSessionId) {
  * @returns true when the file changed.
  */
 export function writeBinding(dshSessionId, provider, conversationRef) {
+  // Version-1 callers passed `(sessionId, conversationId)`. Keep that spelling
+  // working while the browser half migrates to the provider-aware one.
+  if (conversationRef === undefined) {
+    conversationRef = provider
+    provider = 'deepseek'
+  }
   const dsh = canonicalSessionId(dshSessionId)
   const id = safeProviderId(provider)
   if (dsh === '' || id === '') return false
@@ -798,6 +806,10 @@ export function writeBinding(dshSessionId, provider, conversationRef) {
  * @returns the owning DSH Session id, or undefined.
  */
 export function findOwner(provider, conversationRef) {
+  if (conversationRef === undefined) {
+    conversationRef = provider
+    provider = 'deepseek'
+  }
   const id = safeProviderId(provider)
   if (id === '' || typeof conversationRef !== 'string' || conversationRef === '') return undefined
   const bindings = readBindings()
@@ -868,7 +880,8 @@ export function saveGuestSession(storage, cookie, provider = 'deepseek') {
  */
 export function loadGuestSession(provider = 'deepseek') {
   let file = sessionFile(provider)
-  if (!existsSync(file) && (safeProviderId(provider) || 'deepseek') === 'deepseek') {
+  if (!existsSync(file) && (safeProviderId(provider) || 'deepseek') === 'deepseek'
+    && stateDirOverride === null) {
     // One release of the rename: the old single snapshot was DeepSeek's.
     const legacy = join(legacyStateDir(), 'session.json')
     if (existsSync(legacy)) file = legacy

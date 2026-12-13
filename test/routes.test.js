@@ -142,9 +142,8 @@ describe('state route', () => {
     const { status, body } = await host.call(ROUTES.state)
     assert.equal(status, 200)
     assert.equal(body.ok, true)
-    assert.equal(body.pageUrl, 'https://chat.deepseek.com/')
-    assert.equal(body.agentId, 'chat')
     assert.equal(body.sessionQuery, true)
+    assert.ok(Array.isArray(body.sessions))
   })
 
   it('says so when the profile has no sessionQuery', async () => {
@@ -498,38 +497,48 @@ describe('binding route', () => {
     const host = hostWith(undefined)
     const written = await host.call(ROUTES.binding, {
       method: 'POST',
-      body: { dshSessionId: 'route-s1', deepseekSessionId: 'ds-route-1' },
+      body: { dshSessionId: 'route-s1', provider: 'glm-cn', conversationId: 'https://chatglm.cn/chat/a/1' },
     })
     assert.equal(written.status, 200)
     assert.equal(written.body.ok, true)
     assert.equal(written.body.changed, true)
 
-    const forward = await host.call(ROUTES.binding, { query: 'sessionId=route-s1' })
-    assert.equal(forward.body.deepseekSessionId, 'ds-route-1')
+    const forward = await host.call(ROUTES.binding, {
+      query: 'sessionId=route-s1&provider=glm-cn',
+    })
+    assert.equal(forward.body.conversationId, 'https://chatglm.cn/chat/a/1')
 
-    const reverse = await host.call(ROUTES.binding, { query: 'deepseekSessionId=ds-route-1' })
+    const reverse = await host.call(ROUTES.binding, {
+      query: 'provider=glm-cn&conversationId=' + encodeURIComponent('https://chatglm.cn/chat/a/1'),
+    })
     assert.equal(reverse.body.dshSessionId, 'route-s1')
   })
 
   it('reports an unknown conversation as unowned', async () => {
     const host = hostWith(undefined)
-    const { body } = await host.call(ROUTES.binding, { query: 'deepseekSessionId=nobody' })
+    const { body } = await host.call(ROUTES.binding, {
+      query: 'provider=deepseek&conversationId=nobody',
+    })
     assert.equal(body.dshSessionId, null)
   })
 
-  it('forgets on request', async () => {
+  it('forgets one provider without touching the other', async () => {
     const host = hostWith(undefined)
     await host.call(ROUTES.binding, {
       method: 'POST',
-      body: { dshSessionId: 'route-s2', deepseekSessionId: 'ds-route-2' },
+      body: { dshSessionId: 'route-s2', provider: 'deepseek', conversationId: 'ds-route-2' },
+    })
+    await host.call(ROUTES.binding, {
+      method: 'POST',
+      body: { dshSessionId: 'route-s2', provider: 'qwen-intl', conversationId: 'https://chat.qwen.ai/c/2' },
     })
     const forgotten = await host.call(ROUTES.binding, {
       method: 'POST',
-      body: { dshSessionId: 'route-s2', forget: true },
+      body: { dshSessionId: 'route-s2', provider: 'deepseek', forget: true },
     })
     assert.equal(forgotten.body.removed, true)
     const forward = await host.call(ROUTES.binding, { query: 'sessionId=route-s2' })
-    assert.equal(forward.body.deepseekSessionId, null)
+    assert.deepEqual(forward.body.bindings, { 'qwen-intl': 'https://chat.qwen.ai/c/2' })
   })
 
   it('rejects a body-less write', async () => {
@@ -581,24 +590,46 @@ describe('diagnostics route', () => {
 })
 
 describe('session snapshot routes', () => {
-  it('saves and restores the guest login state', async () => {
+  it('saves and restores the guest login state per provider', async () => {
     const host = hostWith(undefined)
     const saved = await host.call(ROUTES.sessionSave, {
       method: 'POST',
-      body: { storage: [['userToken', 'tok']], cookie: 'sid=1' },
+      body: { provider: 'glm-cn', storage: [['userToken', 'tok']], cookie: 'sid=1' },
     })
     assert.equal(saved.status, 200)
+    assert.equal(saved.body.provider, 'glm-cn')
     assert.equal(saved.body.storage, 1)
     assert.equal(saved.body.cookie, true)
 
-    const restored = await host.call(ROUTES.sessionRestore, { method: 'POST' })
+    const restored = await host.call(ROUTES.sessionRestore, {
+      method: 'POST',
+      body: { provider: 'glm-cn' },
+    })
     assert.deepEqual(restored.body.storage, [['userToken', 'tok']])
     assert.equal(restored.body.cookie, 'sid=1')
+
+    // A different site has its own, empty snapshot.
+    const other = await host.call(ROUTES.sessionRestore, {
+      method: 'POST',
+      body: { provider: 'deepseek' },
+    })
+    assert.deepEqual(other.body.storage, [])
+    assert.equal(other.body.cookie, '')
   })
 
   it('rejects a body-less save', async () => {
     const host = hostWith(undefined)
     const { status } = await host.call(ROUTES.sessionSave, { method: 'POST' })
     assert.equal(status, 400)
+  })
+
+  it('rejects a save without a provider', async () => {
+    const host = hostWith(undefined)
+    const { status, body } = await host.call(ROUTES.sessionSave, {
+      method: 'POST',
+      body: { storage: [], cookie: '' },
+    })
+    assert.equal(status, 400)
+    assert.match(String(body.error), /provider/)
   })
 })
