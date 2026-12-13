@@ -1,5 +1,5 @@
 /**
- * dsh-deepseek-webchat — host half.
+ * dsh-context-webchat — host half.
  *
  * Four jobs, all of them things only the Host process can do:
  *
@@ -11,25 +11,26 @@
  *    user/assistant messages a human would recognise, with the system,
  *    developer, tool and injected-prompt events dropped.
  *
- * 2. **Bind DSH Sessions to DeepSeek conversations.** The mapping is a plain
- *    JSON file under the user's own DSH home. It is the browser half that learns
- *    a DeepSeek conversation id (from the guest's own URL), and the Host that
- *    persists it, because a browser guest has no durable storage of its own.
+ * 2. **Bind DSH Sessions to conversations on many chat sites.** The mapping is a
+ *    plain JSON file under the user's own DSH home. It is the browser half that
+ *    learns a conversation reference (the settled URL of the guest), and the
+ *    Host that persists it, because a browser guest has no durable storage of
+ *    its own. Bindings are keyed by DSH Session **and provider**, so one Session
+ *    can remember a conversation on every site it has visited.
  *
- * 3. **Keep the DeepSeek login alive across restarts.** The shell hands every
+ * 3. **Keep each site's login alive across restarts.** The shell hands every
  *    browser guest a **process-lifetime** session partition
  *    (`dsh-sidebar-browser-<uuid>`, no `persist:` prefix, a fresh name every
- *    run), so cookies and site storage die with the app. This half stores the
+ *    run), so cookies and site storage die with the app. This half stores each
  *    guest's `localStorage` and `document.cookie`, captured by the browser half,
- *    and hands them back on the next run.
+ *    in one snapshot per provider, and hands them back on the next run.
  *
  *    Note the honest limit: this Host runs as a plain Node child process
  *    (`ELECTRON_RUN_AS_NODE=1`), *not* inside Electron, so it cannot reach
  *    `session.fromPartition(...).cookies` and cannot carry **HttpOnly** cookies.
- *    The DeepSeek web app keeps its credential in `localStorage.userToken` and
- *    sends it as a bearer token, so replaying site storage is what actually
- *    restores the login; the non-HttpOnly cookie string rides along. See the
- *    README's known limitations.
+ *    Sites that keep a bearer token in `localStorage` restore cleanly; anything
+ *    that keeps its credential in an HttpOnly cookie will ask for a login after
+ *    each restart. See the README's known limitations.
  *
  * 4. **Report what is reachable**, so the browser half can explain itself when
  *    the desktop guest bridge is absent (a plain `dsh web` profile).
@@ -37,61 +38,24 @@
  * No agent tools, no model calls, no outbound network of its own.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 /** Stable cordis plugin name. */
-export const name = 'deepseek-webchat'
+export const name = 'context-webchat'
 
 /** The web server is the only service this plugin needs. */
 export const inject = ['webServer']
 
-/** The page this plugin exists to show. */
-export const PAGE_URL = 'https://chat.deepseek.com/'
-
-/**
- * DeepSeek's own route table (read from its shipped bundle) is
- * `/a/:agentId/s/:sessionId`, and the default agent is `chat`. So a conversation
- * is addressable as a plain URL — no in-page JavaScript is needed to open one.
- */
-export const AGENT_ID = 'chat'
-
-/**
- * Build the DeepSeek conversation URL for one conversation id.
- * @param sessionId - DeepSeek conversation id.
- * @returns the absolute URL that opens that conversation.
- */
-export function deepseekConversationUrl(sessionId) {
-  return `${PAGE_URL}a/${AGENT_ID}/s/${encodeURIComponent(sessionId)}`
-}
-
-/**
- * Extract a DeepSeek conversation id from a chat.deepseek.com URL.
- * @param value - any URL string the guest reports.
- * @returns the conversation id, or undefined when the URL names none.
- */
-export function deepseekSessionIdOf(value) {
-  if (typeof value !== 'string' || value === '') return undefined
-  let url
-  try {
-    url = new URL(value)
-  } catch {
-    return undefined
-  }
-  if (url.hostname !== 'chat.deepseek.com') return undefined
-  const match = /^\/a\/[^/]+\/s\/([^/?#]+)\/?$/.exec(url.pathname)
-  return match === null ? undefined : decodeURIComponent(match[1])
-}
-
 /** Route family; the browser half spells the same paths. */
 export const ROUTES = {
-  state: '/api/dsh-deepseek-webchat/state',
-  messages: '/api/dsh-deepseek-webchat/messages',
-  binding: '/api/dsh-deepseek-webchat/binding',
-  sessionRestore: '/api/dsh-deepseek-webchat/session/restore',
-  sessionSave: '/api/dsh-deepseek-webchat/session/save',
-  diag: '/api/dsh-deepseek-webchat/diag',
+  state: '/api/dsh-context-webchat/state',
+  messages: '/api/dsh-context-webchat/messages',
+  binding: '/api/dsh-context-webchat/binding',
+  sessionRestore: '/api/dsh-context-webchat/session/restore',
+  sessionSave: '/api/dsh-context-webchat/session/save',
+  diag: '/api/dsh-context-webchat/diag',
 }
 
 /**
@@ -112,10 +76,10 @@ let lastDiagnostics = null
 let stateDirOverride = null
 
 /**
- * @returns the directory holding this plugin's two JSON files.
+ * @returns the directory holding this plugin's JSON files.
  */
 export function stateDir() {
-  return stateDirOverride ?? join(homedir(), '.dsh', 'dsh-deepseek-webchat')
+  return stateDirOverride ?? join(homedir(), '.dsh', 'dsh-context-webchat')
 }
 
 /** Point the state directory somewhere else (tests only). @param dir - absolute path. */
@@ -123,14 +87,41 @@ export function setStateDir(dir) {
   stateDirOverride = dir
 }
 
-/** @returns the DSH-Session → DeepSeek-conversation mapping file path. */
+/**
+ * The pre-rename directory, read only for migration.
+ *
+ * 0.9.1 and older wrote bindings and a single login snapshot here. Reading them
+ * once means a rename does not cost the user their saved logins or conversation
+ * bindings; new writes always go to {@link stateDir}.
+ * @returns the legacy directory path.
+ */
+export function legacyStateDir() {
+  return join(homedir(), '.dsh', 'dsh-deepseek-webchat')
+}
+
+/**
+ * Reduce a provider id to something safe to use in a file name.
+ * @param value - provider id from the browser half.
+ * @returns the id, or '' when it is not a plausible provider id.
+ */
+export function safeProviderId(value) {
+  if (typeof value !== 'string') return ''
+  const id = value.trim().toLowerCase()
+  return /^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ? id : ''
+}
+
+/** @returns the DSH-Session → conversation-binding mapping file path. */
 export function bindingsFile() {
   return join(stateDir(), 'bindings.json')
 }
 
-/** @returns the guest session snapshot file path. */
-export function sessionFile() {
-  return join(stateDir(), 'session.json')
+/**
+ * @param provider - provider id; defaults to DeepSeek for the legacy route.
+ * @returns one provider's guest-session snapshot file path.
+ */
+export function sessionFile(provider = 'deepseek') {
+  const id = safeProviderId(provider) || 'deepseek'
+  return join(stateDir(), 'sessions', `${id}.json`)
 }
 
 /**
@@ -694,30 +685,75 @@ export function canonicalSessionId(value) {
   return trimmed.startsWith('session-') ? trimmed.slice('session-'.length) : trimmed
 }
 
-/** @returns the whole DSH-Session → DeepSeek-conversation map, canonically keyed. */
-export function readBindings() {
-  const raw = readJsonFile(bindingsFile())
+/**
+ * Normalise one stored binding map.
+ *
+ * Version 1 stored a bare conversation id per Session, because DeepSeek was the
+ * only site. Version 2 stores a provider → conversation reference map per
+ * Session. Both shapes are accepted: a string is read as a DeepSeek binding, so
+ * an upgrade does not lose what the user had open.
+ * @param raw - parsed `bindings.json`.
+ * @returns `{ [dshSessionId]: { [provider]: conversationRef } }`.
+ */
+export function normalizeBindings(raw) {
   const map = raw?.bindings
   if (typeof map !== 'object' || map === null || Array.isArray(map)) return {}
-  // Canonicalise on read, so entries written before this existed — and entries
-  // written by a caller holding the prefixed form — still resolve.
   const out = {}
   for (const [key, value] of Object.entries(map)) {
     const canonical = canonicalSessionId(key)
     if (canonical === '') continue
-    if (typeof value !== 'string' || value === '') continue
-    out[canonical] = value
+    if (typeof value === 'string') {
+      if (value !== '') out[canonical] = { deepseek: value }
+      continue
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+    const byProvider = {}
+    for (const [provider, ref] of Object.entries(value)) {
+      const id = safeProviderId(provider)
+      if (id === '') continue
+      if (typeof ref === 'string' && ref !== '') byProvider[id] = ref
+    }
+    if (Object.keys(byProvider).length > 0) out[canonical] = byProvider
   }
   return out
 }
 
 /**
- * @param dshSessionId - DSH Session id, in either form.
- * @returns the bound DeepSeek conversation id, or undefined.
+ * @returns every Session's provider → conversation map, canonically keyed.
+ *
+ * The pre-rename file is read when the new one does not exist yet, so the first
+ * launch after the rename still knows the user's history.
  */
-export function readBinding(dshSessionId) {
-  const value = readBindings()[canonicalSessionId(dshSessionId)]
+export function readBindings() {
+  let file = bindingsFile()
+  if (!existsSync(file)) {
+    const legacy = join(legacyStateDir(), 'bindings.json')
+    if (existsSync(legacy)) file = legacy
+    else return {}
+  }
+  return normalizeBindings(readJsonFile(file))
+}
+
+/**
+ * @param dshSessionId - DSH Session id, in either form.
+ * @param provider - provider id.
+ * @returns the bound conversation reference, or undefined.
+ */
+export function readBinding(dshSessionId, provider = 'deepseek') {
+  const id = safeProviderId(provider)
+  if (id === '') return undefined
+  const byProvider = readBindings()[canonicalSessionId(dshSessionId)]
+  if (byProvider === undefined) return undefined
+  const value = byProvider[id]
   return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * @param dshSessionId - DSH Session id, in either form.
+ * @returns that Session's provider → conversation map, or an empty object.
+ */
+export function readBindingsOf(dshSessionId) {
+  return readBindings()[canonicalSessionId(dshSessionId)] ?? {}
 }
 
 /**
@@ -725,59 +761,77 @@ export function readBinding(dshSessionId) {
  *
  * Rewriting the same pair is a no-op, so the browser half can call this on every
  * navigation without churning the disk. A conversation already claimed by a
- * *different* Session is refused: the guest landing in someone else's
- * conversation must not quietly steal its binding. Re-pointing this Session at a
- * conversation nobody owns is allowed, and is how "the current conversation
- * changed, so follow it" works.
+ * *different* Session on the **same provider** is refused: a guest landing in
+ * someone else's conversation must not quietly steal its binding. Re-pointing
+ * this Session at a conversation nobody owns is allowed, and is how "the current
+ * conversation changed, so follow it" works.
  * @param dshSessionId - DSH Session id, in either form.
- * @param deepseekSessionId - DeepSeek conversation id.
+ * @param provider - provider id.
+ * @param conversationRef - a provider URL (absolute) or a legacy bare id.
  * @returns true when the file changed.
  */
-export function writeBinding(dshSessionId, deepseekSessionId) {
+export function writeBinding(dshSessionId, provider, conversationRef) {
   const dsh = canonicalSessionId(dshSessionId)
-  if (dsh === '') return false
-  if (typeof deepseekSessionId !== 'string' || deepseekSessionId === '') return false
+  const id = safeProviderId(provider)
+  if (dsh === '' || id === '') return false
+  if (typeof conversationRef !== 'string' || conversationRef === '') return false
   const bindings = readBindings()
-  if (bindings[dsh] === deepseekSessionId) return false
-  for (const [owner, value] of Object.entries(bindings)) {
-    if (owner !== dsh && value === deepseekSessionId) return false
+  const mine = bindings[dsh] ?? {}
+  if (mine[id] === conversationRef) return false
+  for (const [owner, byProvider] of Object.entries(bindings)) {
+    if (owner !== dsh && byProvider[id] === conversationRef) return false
   }
-  bindings[dsh] = deepseekSessionId
-  writeJsonFile(bindingsFile(), { version: 1, bindings })
+  bindings[dsh] = { ...mine, [id]: conversationRef }
+  writeJsonFile(bindingsFile(), { version: 2, bindings })
   return true
 }
 
 /**
- * Find which DSH Session owns a DeepSeek conversation.
+ * Find which DSH Session owns a conversation on one provider.
  *
  * The browser half needs this before it can tell whether the guest is already
  * sitting in *this* Session's conversation or in one belonging to a Session the
  * user has since switched away from — the difference between adopting the page
  * and leaving it alone.
- * @param deepseekSessionId - DeepSeek conversation id.
+ * @param provider - provider id.
+ * @param conversationRef - a provider URL (absolute) or a legacy bare id.
  * @returns the owning DSH Session id, or undefined.
  */
-export function findOwner(deepseekSessionId) {
-  if (typeof deepseekSessionId !== 'string' || deepseekSessionId === '') return undefined
+export function findOwner(provider, conversationRef) {
+  const id = safeProviderId(provider)
+  if (id === '' || typeof conversationRef !== 'string' || conversationRef === '') return undefined
   const bindings = readBindings()
-  for (const [dshSessionId, value] of Object.entries(bindings)) {
-    if (value === deepseekSessionId) return dshSessionId
+  for (const [dshSessionId, byProvider] of Object.entries(bindings)) {
+    if (byProvider[id] === conversationRef) return dshSessionId
   }
   return undefined
 }
 
 /**
- * Forget one binding, so the next visit starts a fresh DeepSeek conversation.
+ * Forget one Session's binding(s).
  * @param dshSessionId - DSH Session id, in either form.
+ * @param provider - optional provider id; omit to forget every site.
  * @returns true when something was removed.
  */
-export function deleteBinding(dshSessionId) {
+export function deleteBinding(dshSessionId, provider) {
   const dsh = canonicalSessionId(dshSessionId)
   if (dsh === '') return false
   const bindings = readBindings()
-  if (!(dsh in bindings)) return false
-  delete bindings[dsh]
-  writeJsonFile(bindingsFile(), { version: 1, bindings })
+  const mine = bindings[dsh]
+  if (mine === undefined) return false
+  const id = provider === undefined ? '' : safeProviderId(provider)
+  let removed = false
+  if (id === '') {
+    removed = true
+    delete bindings[dsh]
+  } else if (id in mine) {
+    removed = true
+    delete mine[id]
+    if (Object.keys(mine).length === 0) delete bindings[dsh]
+    else bindings[dsh] = mine
+  }
+  if (!removed) return false
+  writeJsonFile(bindingsFile(), { version: 2, bindings })
   return true
 }
 
@@ -786,14 +840,16 @@ export function deleteBinding(dshSessionId) {
 //#region guest session snapshot
 
 /**
- * Persist the guest's own storage and cookie string.
+ * Persist one guest's own storage and cookie string.
  * @param storage - `[key, value]` pairs from the guest's localStorage.
  * @param cookie - the guest's `document.cookie`.
+ * @param provider - provider id; defaults to DeepSeek for the legacy route.
  * @returns the snapshot that was written.
  */
-export function saveGuestSession(storage, cookie) {
+export function saveGuestSession(storage, cookie, provider = 'deepseek') {
   const snapshot = {
-    version: 1,
+    version: 2,
+    provider: safeProviderId(provider) || 'deepseek',
     savedAt: new Date().toISOString(),
     storage: Array.isArray(storage)
       ? storage.filter(
@@ -802,15 +858,22 @@ export function saveGuestSession(storage, cookie) {
       : [],
     cookie: typeof cookie === 'string' ? cookie : '',
   }
-  writeJsonFile(sessionFile(), snapshot)
+  writeJsonFile(sessionFile(provider), snapshot)
   return snapshot
 }
 
 /**
+ * @param provider - provider id; defaults to DeepSeek for the legacy route.
  * @returns the stored guest state, or null when nothing usable is saved.
  */
-export function loadGuestSession() {
-  const snapshot = readJsonFile(sessionFile())
+export function loadGuestSession(provider = 'deepseek') {
+  let file = sessionFile(provider)
+  if (!existsSync(file) && (safeProviderId(provider) || 'deepseek') === 'deepseek') {
+    // One release of the rename: the old single snapshot was DeepSeek's.
+    const legacy = join(legacyStateDir(), 'session.json')
+    if (existsSync(legacy)) file = legacy
+  }
+  const snapshot = readJsonFile(file)
   if (snapshot === null) return null
   const storage = Array.isArray(snapshot.storage) ? snapshot.storage : []
   const cookie = typeof snapshot.cookie === 'string' ? snapshot.cookie : ''
@@ -1078,6 +1141,24 @@ function messageOf(error) {
 }
 
 /**
+ * List the providers that have a saved login snapshot.
+ * @returns provider ids, sorted.
+ */
+export function savedSessionProviders() {
+  const dir = join(stateDir(), 'sessions')
+  try {
+    if (!existsSync(dir)) return []
+    return readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => name.slice(0, -'.json'.length))
+      .filter((name) => safeProviderId(name) === name)
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+/**
  * Register this plugin's routes.
  * @param ctx - Host context carrying `webServer`.
  */
@@ -1088,14 +1169,12 @@ export function apply(ctx) {
     handler: (req, res) => {
       json(res, 200, {
         ok: true,
-        pageUrl: PAGE_URL,
-        agentId: AGENT_ID,
         sessionQuery: ctx.get('sessionQuery') !== undefined,
         bindings: Object.keys(readBindings()).length,
-        sessionSaved: readJsonFile(sessionFile()) !== null,
+        sessions: savedSessionProviders(),
       })
     },
-  }), 'deepseek-webchat: state route')
+  }), 'context-webchat: state route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -1107,7 +1186,7 @@ export function apply(ctx) {
       const advanced = queryParam(req.url, 'advanced') === '1'
       json(res, 200, await readSessionMessages(ctx, sessionId, advanced))
     },
-  }), 'deepseek-webchat: messages route')
+  }), 'context-webchat: messages route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -1117,15 +1196,23 @@ export function apply(ctx) {
       // mapping seen from different sides and splitting them would let the
       // browser half observe a half-applied state.
       if (req.method === 'GET') {
-        // Forward lookup asks "which conversation does this Session own"; the
-        // reverse one asks "whose conversation is this".
-        const reverse = queryParam(req.url, 'deepseekSessionId')
+        // Reverse lookup asks "whose conversation is this"; a forward one asks
+        // "which conversations does this Session own", optionally narrowed to
+        // one provider.
+        const reverse = queryParam(req.url, 'conversationId')
+        const providerParam = queryParam(req.url, 'provider') ?? ''
         if (reverse !== undefined) {
-          json(res, 200, { ok: true, dshSessionId: findOwner(reverse) ?? null })
+          const provider = safeProviderId(providerParam)
+          json(res, 200, { ok: true, dshSessionId: findOwner(provider, reverse) ?? null })
           return
         }
         const sessionId = queryParam(req.url, 'sessionId')
-        json(res, 200, { ok: true, deepseekSessionId: readBinding(sessionId) ?? null })
+        if (providerParam !== '') {
+          const provider = safeProviderId(providerParam)
+          json(res, 200, { ok: true, provider, conversationId: readBinding(sessionId, provider) ?? null })
+          return
+        }
+        json(res, 200, { ok: true, bindings: readBindingsOf(sessionId) })
         return
       }
       const body = await readJsonBody(req)
@@ -1134,13 +1221,22 @@ export function apply(ctx) {
         return
       }
       if (body.forget === true) {
-        json(res, 200, { ok: true, removed: deleteBinding(body.dshSessionId), deepseekSessionId: null })
+        json(res, 200, {
+          ok: true,
+          removed: deleteBinding(body.dshSessionId, body.provider),
+          conversationId: null,
+        })
         return
       }
-      const changed = writeBinding(body.dshSessionId, body.deepseekSessionId)
-      json(res, 200, { ok: true, changed, deepseekSessionId: body.deepseekSessionId })
+      const provider = safeProviderId(body.provider)
+      if (provider === '') {
+        json(res, 400, { ok: false, error: 'a provider id is required' })
+        return
+      }
+      const changed = writeBinding(body.dshSessionId, provider, body.conversationId)
+      json(res, 200, { ok: true, changed, provider, conversationId: body.conversationId })
     },
-  }), 'deepseek-webchat: binding route')
+  }), 'context-webchat: binding route')
 
   // Diagnostics the browser half reports about itself. Read-only in effect: a
   // GET returns the last snapshot, a POST replaces it. Nothing here is needed
@@ -1174,20 +1270,23 @@ export function apply(ctx) {
       lastDiagnostics = { at: Date.now(), ...body }
       json(res, 200, { ok: true })
     },
-  }), 'deepseek-webchat: diagnostics route')
+  }), 'context-webchat: diagnostics route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTES.sessionRestore,
-    handler: (req, res) => {
-      const saved = loadGuestSession()
+    handler: async (req, res) => {
+      const body = req.method === 'POST' ? await readJsonBody(req) : null
+      const provider = safeProviderId(body?.provider ?? queryParam(req.url, 'provider')) || 'deepseek'
+      const saved = loadGuestSession(provider)
       json(res, 200, {
         ok: true,
+        provider,
         storage: saved === null ? [] : saved.storage,
         cookie: saved === null ? '' : saved.cookie,
       })
     },
-  }), 'deepseek-webchat: session restore route')
+  }), 'context-webchat: session restore route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -1198,8 +1297,18 @@ export function apply(ctx) {
         json(res, 400, { ok: false, error: 'a JSON body is required' })
         return
       }
-      const snapshot = saveGuestSession(body.storage, body.cookie)
-      json(res, 200, { ok: true, storage: snapshot.storage.length, cookie: snapshot.cookie !== '' })
+      const provider = safeProviderId(body.provider)
+      if (provider === '') {
+        json(res, 400, { ok: false, error: 'a provider id is required' })
+        return
+      }
+      const snapshot = saveGuestSession(body.storage, body.cookie, provider)
+      json(res, 200, {
+        ok: true,
+        provider,
+        storage: snapshot.storage.length,
+        cookie: snapshot.cookie !== '',
+      })
     },
-  }), 'deepseek-webchat: session save route')
+  }), 'context-webchat: session save route')
 }
