@@ -156,6 +156,8 @@ test('the body opens on the quote interface, with the site chooser first', { ski
       useTabInfo: () => ({ tab: { sessionId: 's1', visible: true } }),
     }))
     assert.match(html, /dswc-providerPanel/, 'the first run must offer the site chooser')
+    assert.match(html, /provider\.moveUp/, 'the site order controls are missing')
+    assert.match(html, /provider\.bad/, 'DeepSeek must carry its warning')
     assert.match(html, /dswc-toolbar/)
     assert.equal(/dswc-host/.test(html), false, 'the page view is not the default')
   } finally {
