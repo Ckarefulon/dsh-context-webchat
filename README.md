@@ -114,7 +114,7 @@ left in place; delete that directory to remove them too.
 
 ## Using it
 
-1. **Open the tab.** Pick 「上下文聊网页版」 from the sidebar column's guide.
+1. **Open the tab.** Pick 「上下文询问」 from the sidebar column's guide.
 2. **Choose a site.** On first use the chooser is the first thing the tab shows.
    The two groups fold; `↑`/`↓` reorder sites within a group. The choice is
    remembered, and each site has its own login.
