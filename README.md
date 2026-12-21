@@ -305,9 +305,27 @@ has no height at some sidebar widths.
 reader prefers the live Session's own log and falls back to a read-only
 persistence handle, neither of which replays.
 
-**Desktop only.** The embedded page needs the desktop browser guest channel. In
-a plain `dsh web` profile the panel says so instead of falling back to an iframe
-(which the sites refuse anyway).
+**Embedding is desktop-only; remote web access has a copy mode.** The embedded
+site needs the desktop browser guest channel. When the page is opened through a
+remote browser (Tailscale Serve / another device) or a plain `dsh web` profile,
+there is no Electron preload and therefore no `dshDesktop.browser`: the panel no
+longer stops at a dead-end “no browser channel” notice. The quote picker keeps
+working against the Host over HTTP — the same filters, message/turn selection,
+preview and compose — and the action row becomes **复制引用内容 (Copy quote text)**
+and **打开站点 (Open site)**:
+
+1. pick the rows and optionally type a question;
+2. press **复制引用内容** — it uses the async Clipboard API when the remote page
+   allows it, and falls back to a temporary textarea plus `execCommand('copy')`;
+   if both are refused, open **预览** to select and copy manually;
+3. press **打开站点** to open the chosen provider's web app in a new tab (a
+   blocked popup reports the URL to open by hand), paste, and send there.
+
+Remote mode never creates a guest lease, never posts browser-state snapshots and
+never navigates or overwrites a Session's desktop binding; toolbar Reload,
+Unbind, Fill and Send are hidden because there is no embedded composer.
+Conversation continuity in remote mode therefore stays with the browser tabs the
+user opens; it is not recorded back into the desktop binding map.
 
 **One tab per DSH Session.** The tab kind is single-instance, so you cannot open
 two chat panels side by side for the same Session.
@@ -397,8 +415,9 @@ two still match.
 After editing `src/`, run `npm run build` and commit both trees.
 
 The tests that render are `test/render.test.mjs`, `test/picker-dom.test.mjs`,
-`test/list-height.test.mjs`, `test/layout.test.mjs` and
-`test/guest-lifecycle.test.mjs`. They skip without local React/jsdom;
+`test/list-height.test.mjs`, `test/layout.test.mjs`,
+`test/guest-lifecycle.test.mjs` and `test/remote-dom.test.mjs`. They skip without
+local React/jsdom;
 `npm run check:render` installs those into a git-ignored `.tools/`.
 
 ```

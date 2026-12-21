@@ -132,7 +132,7 @@ test('apply registers the tab and the body, and nothing in the header', { skip }
   assert.equal(registered.tab.guide?.[0]?.id, 'open', 'the guide door is gone too')
 })
 
-test('the body renders the "no browser channel" notice rather than throwing', { skip }, () => {
+test('without a desktop bridge the panel renders in remote copy mode instead of throwing or dead-ending', { skip }, () => {
   const element = React.createElement(body, {
     sessionId: 's1',
     t: (key) => key,
@@ -141,7 +141,9 @@ test('the body renders the "no browser channel" notice rather than throwing', { 
   const html = renderToStaticMarkup(element)
   assert.match(html, /dswc-root/)
   assert.match(html, /dswc-toolbar/)
-  assert.match(html, /status\.nobridge/)
+  assert.match(html, /data-state="remote"/)
+  assert.match(html, /remote\.bannerTitle/)
+  assert.doesNotMatch(html, /status\.nobridgeHint/, 'the dead-end hint is only shown on the remote landing view')
 })
 
 test('the body opens on the quote interface, with the site chooser first', { skip }, () => {

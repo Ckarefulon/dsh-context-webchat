@@ -691,7 +691,7 @@ describe('desktop guest channel', () => {
     assert.ok(park > -1)
     const head = bundle.slice(Math.max(0, park - 700), park)
     assert.ok(
-      /if \(!tabVisible\) \{[\s\S]{0,80}?hideOverlay\(\)/.test(head),
+      /if \(!tabVisible \|\| remoteMode\) \{[\s\S]{0,80}?hideOverlay\(\)/.test(head),
       'a hidden tab must hide the guest',
     )
     // And it must re-park when the tab comes back.

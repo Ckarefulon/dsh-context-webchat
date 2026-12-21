@@ -395,8 +395,24 @@ window.__ModuleLoader__.load({
 			'login.guest': '该站点当前是匿名访客会话，不是已登录账号；需要账号功能请在页面内登录。',
 			'login.protected': '匿名访客状态没有覆盖已保存的账号登录；请刷新页面或重新登录。',
 			'login.unknown': '无法确认该站点的登录状态；你填入的内容会以当前浏览器会话发送给站点。',
-			'status.nobridge': '当前环境没有桌面浏览器通道，无法嵌入真实网页版。',
-			'status.nobridgeHint': '请在 DSH 桌面版里使用；`dsh web` 之类的普通网页 profile 不带这个通道。',
+			'remote.bannerTitle': '远程模式：选上下文、复制，再到站点标签页粘贴发送。',
+			'remote.bannerHint': '当前通过远程网页访问，没有桌面内嵌浏览器通道。选消息和复制照常可用；内嵌网页只在 DSH 桌面版提供。',
+			'remote.steps': '① 选消息 → ② 复制引用内容 → ③ 打开站点新标签页 → ④ 在该站点的输入框粘贴并发送。',
+			'remote.open': '打开站点',
+			'remote.status': '远程模式：不内嵌网页；复制引用内容后到站点标签页粘贴发送',
+			'remote.openFailed': '没有打开新标签页（{error}）。请手动打开 {provider}，粘贴后发送。',
+			'remote.openBlocked': '浏览器拦截了新标签页。请手动打开 {provider}：{url}',
+			'remote.opened': '已尝试在新标签页打开 {provider}。请切到该标签页，粘贴已复制的内容后发送。',
+			'remote.copyNeeded': '已在新标签页打开 {provider}。请回到这里点「复制」，再到该标签页粘贴发送。',
+			'remote.boundNote': '当前 DSH 会话在此站点上已有绑定，但远程模式不会内嵌网页，也不会改写它；绑定仍由桌面版使用。',
+			'action.copyQuote': '复制引用内容',
+			'toast.copiedRemote': '已复制到剪贴板。请切到站点标签页，粘贴到聊天输入框后发送。',
+			'toast.copyFailed': '浏览器拒绝了剪贴板写入。请点开「预览」手动全选复制，或允许此站点访问剪贴板后重试。',
+			'toast.openFailed': '没有打开新标签页（{error}）。请手动打开 {provider} 首页，粘贴后再发送。',
+			'toast.openManual': '请手动打开 {provider} 首页：{url}',
+			'remote.noProvider': '先在顶部选择一个要引用的站点，然后复制内容。',
+			'remote.previewHint': '展开后可以手动选中并复制全部内容。',
+			'status.nobridgeHint': '嵌入网页版需要桌面版的浏览器通道；远程网页访问时请用下面的「复制引用内容」和「打开站点」。',
 			'status.failed': '嵌入失败：{error}',
 			'status.filling': '正在填入…',
 			'toast.filled': '已填入 {provider} 输入框（{count} 字），请手动按 Enter 发送。',
@@ -508,8 +524,25 @@ window.__ModuleLoader__.load({
 			'login.guest': 'This site currently has an anonymous guest session, not a signed-in account. Sign in on the page to use account features.',
 			'login.protected': 'An anonymous guest state was not allowed to replace your saved account login. Reload or sign in again on the page.',
 			'login.unknown': 'Sign-in state is unknown for this site. Whatever you enter is sent to the site as this browser session.',
+			'remote.bannerTitle': 'Remote mode: pick context, copy it, then paste into the site tab and send.',
+			'remote.bannerHint': 'You are viewing this through remote web access: there is no embedded desktop browser channel. Picking and copying work here; the embedded page is available in the DSH desktop app.',
+			'remote.steps': '1 Pick messages → 2 Copy quote text → 3 Open the site in a new tab → 4 Paste into its composer and send.',
+			'remote.open': 'Open site',
+			'remote.status': 'Remote mode: no embedded page; copy the quote and paste it in the site tab',
+			'remote.openFailed': 'Could not open a new tab ({error}). Open {provider} yourself, then paste and send.',
+			'remote.openBlocked': 'The browser blocked the new tab. Open {provider} yourself: {url}',
+			'remote.opened': 'Tried to open {provider} in a new tab. Switch to that tab, paste the copied text, and send.',
+			'remote.copyNeeded': 'Opened {provider} in a new tab. Come back here, press Copy, then paste and send in that tab.',
+			'remote.boundNote': 'This DSH Session already has a binding on this site, but remote mode does not embed the page and will not overwrite it; the desktop app still uses the binding.',
+			'action.copyQuote': 'Copy quote text',
+			'toast.copiedRemote': 'Copied to the clipboard. Switch to the site tab, paste into its composer, and send.',
+			'toast.copyFailed': 'The browser refused the clipboard write. Open the preview and copy manually, or allow clipboard access for this site and try again.',
+			'toast.openFailed': 'Could not open a new tab ({error}). Open the {provider} home page yourself, then paste and send.',
+			'toast.openManual': 'Open the {provider} home page yourself: {url}',
+			'remote.noProvider': 'Pick a site in the toolbar first, then copy the text.',
+			'remote.previewHint': 'Expand this to select and copy the full text manually.',
 			'status.nobridge': 'No desktop browser channel here, so the real web app cannot be embedded.',
-			'status.nobridgeHint': 'Use the DSH desktop app; a plain `dsh web` profile does not carry this channel.',
+			'status.nobridgeHint': 'Embedding a real web app needs the desktop browser channel; over remote web access use Copy quote text and Open site below.',
 			'status.failed': 'Embedding failed: {error}',
 			'status.filling': 'Filling…',
 			'toast.filled': 'Filled the {provider} composer ({count} chars) — press Enter yourself to send.',
@@ -1005,6 +1038,9 @@ window.__ModuleLoader__.load({
 				'.dswc-loginNotice{flex:0 0 auto;padding:4px 8px;font-size:11px;line-height:1.4;border-bottom:.5px solid var(--dsw-alias-border-l4,rgba(128,128,128,.2));color:var(--dsw-alias-label-secondary,#8b949e);overflow-wrap:anywhere}',
 				'.dswc-loginNotice[data-login="anonymous"]{color:#b08800}',
 				'.dswc-status[data-state="error"]{color:#d1242f}',
+				'.dswc-status[data-state="remote"]{color:var(--dsw-alias-state-business-primary,#4d6bfe)}',
+				'.dswc-remoteBanner{flex:none;margin:8px 8px 0;padding:8px 10px;border-radius:var(--dsw-radius-sm,8px);border:1px solid var(--dsw-alias-border-l4,rgba(128,128,128,.28));background:var(--dsw-alias-bg-layer-2,rgba(77,107,254,.06));font-size:11px;line-height:1.5;overflow-wrap:anywhere}',
+				'.dswc-remoteBanner strong{display:block;font-weight:600;margin-bottom:2px}',
 				'.dswc-gap{flex:1 1 auto}',
 				'.dswc-button{font:inherit;font-size:11px;padding:3px 8px;border-radius:var(--dsw-radius-sm,8px);border:1px solid var(--dsw-alias-border-l4,rgba(128,128,128,.35));background:transparent;color:inherit;cursor:pointer;white-space:nowrap}',
 				'.dswc-button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12))}',
@@ -2531,6 +2567,44 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
+		 * Copy text to the clipboard, with a fallback for browsers where the async
+		 * Clipboard API is unavailable (plain HTTP or a remote page in a webview
+		 * without clipboard permission). The fallback uses a temporary textarea and
+		 * the classic copy command, and always reports whether it succeeded.
+		 * @param text - the exact text to copy.
+		 * @returns true when a copy command was accepted.
+		 */
+		async function copyTextToClipboard(text) {
+			try {
+				if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+					await navigator.clipboard.writeText(text)
+					return true
+				}
+			} catch (error) {
+				// Permission denied or an insecure context: try the legacy path below.
+			}
+			try {
+				if (typeof document === 'undefined' || typeof document.createElement !== 'function' || document.body === null) return false
+				const area = document.createElement('textarea')
+				area.value = text
+				area.setAttribute('readonly', '')
+				area.setAttribute('aria-hidden', 'true')
+				area.style.position = 'fixed'
+				area.style.top = '-1000px'
+				area.style.opacity = '0'
+				document.body.appendChild(area)
+				area.focus()
+				area.select()
+				if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, text.length)
+				const ok = typeof document.execCommand === 'function' && document.execCommand('copy') === true
+				document.body.removeChild(area)
+				return ok
+			} catch (error) {
+				return false
+			}
+		}
+
+		/**
 		 * The label for one row, used both in the list and in the blockquote.
 		 * @param row - a picker row.
 		 * @param labels - `{ user, assistant, tool, kind }`.
@@ -3418,6 +3492,10 @@ window.__ModuleLoader__.load({
 			// old always-park behaviour rather than hiding the guest forever.
 			const tabVisible = tabInfo?.tab?.visible !== false
 			const t = props.t ?? fallbackTranslate()
+			// A remote / plain web page has no Electron preload, so there is no
+			// dshDesktop.browser channel and no <webview>. The picker still works
+			// against the Host over HTTP; its actions switch to copy + open.
+			const remoteMode = !hasBridge()
 
 			const hostRef = React.useRef(null)
 			const [version, setVersion] = React.useState(0)
@@ -3602,9 +3680,9 @@ window.__ModuleLoader__.load({
 			// A hidden retained body is detached and loses every privilege; it keeps
 			// its own state but cannot navigate, observe or bind the shared guest.
 			React.useEffect(() => {
-				if (sessionId === undefined) return
+				if (sessionId === undefined || remoteMode) return
 				void setPresence(ctx, sessionId, providerId, tabVisible === true)
-			}, [sessionId, providerId, tabVisible])
+			}, [sessionId, providerId, tabVisible, remoteMode])
 
 			// This body's own cleanup (visibility going false is handled above).
 			// Unmounting is covered by the lifetime registration.
@@ -3627,7 +3705,7 @@ window.__ModuleLoader__.load({
 			// Depends on `pickerOpen` and `tabVisible` alone: re-running this effect
 			// is itself a hide/show cycle.
 			React.useEffect(() => {
-				if (!tabVisible) {
+				if (!tabVisible || remoteMode) {
 					hideOverlay()
 					return undefined
 				}
@@ -4260,13 +4338,29 @@ window.__ModuleLoader__.load({
 			}, [preview, t, replaceSelection, provider])
 
 			const copy = React.useCallback(async () => {
-				try {
-					await navigator.clipboard.writeText(preview)
-					setToast(t('toast.copied'))
-				} catch (error) {
-					setToast(String(error))
+				if (preview.trim() === '') return
+				const ok = await copyTextToClipboard(preview)
+				setToast(ok
+					? t(remoteMode ? 'toast.copiedRemote' : 'toast.copied')
+					: t('toast.copyFailed'))
+			}, [preview, t, remoteMode])
+
+			/** Open the provider's own web app in a new browser tab (remote mode). */
+			const openSite = React.useCallback(() => {
+				const url = provider?.url
+				if (url === undefined) {
+					setToast(t('remote.noProvider'))
+					return
 				}
-			}, [preview, t])
+				try {
+					const opened = window.open(url, '_blank', 'noopener,noreferrer')
+					setToast(opened === null
+						? format(t('remote.openBlocked'), { provider: provider.name, url })
+						: format(t('remote.opened'), { provider: provider.name }))
+				} catch (error) {
+					setToast(format(t('remote.openFailed'), { provider: provider.name, error: String(error) }))
+				}
+			}, [provider, t])
 
 			// The pacing state, refreshed while the picker is open: the gate is a
 			// rolling window, so its answer ages out on its own and a button that
@@ -4400,10 +4494,10 @@ window.__ModuleLoader__.load({
 			}, [pickerOpen, view, previewOpen])
 
 			const unbind = React.useCallback(async () => {
-				if (sessionId === undefined || provider === undefined) return
+				if (sessionId === undefined || provider === undefined || remoteMode) return
 				const result = await startNewConversation(ctx)
 				if (result.ok === true) setToast(t('toast.rebound'))
-			}, [sessionId, provider, t])
+			}, [sessionId, provider, t, remoteMode])
 
 			const state = guestState(ctx)
 			const providerName = provider?.name ?? t('provider.choose')
@@ -4434,8 +4528,11 @@ window.__ModuleLoader__.load({
 
 			// A glyph, not a sentence: the full status is the tooltip, because a
 			// failure message is far too long for a toolbar.
-			const statusGlyph = state.failure !== '' ? '⚠' : (bound !== null ? '●' : '○')
-			const statusState = state.failure !== '' ? 'error' : (ctx.binding.state === 'foreign' ? 'foreign' : (bound !== null ? 'bound' : 'unbound'))
+			if (remoteMode) {
+				statusText = t('remote.status')
+			}
+			const statusGlyph = remoteMode ? '↗' : (state.failure !== '' ? '⚠' : (bound !== null ? '●' : '○'))
+			const statusState = remoteMode ? 'remote' : (state.failure !== '' ? 'error' : (ctx.binding.state === 'foreign' ? 'foreign' : (bound !== null ? 'bound' : 'unbound')))
 
 			// Two strips, and the split is what they are for rather than where they
 			// fit. The 38px strip is the shell's own tab-header line and carries
@@ -4506,6 +4603,13 @@ window.__ModuleLoader__.load({
 								setProviderOpen(true)
 								return
 							}
+							if (remoteMode) {
+								if (!pickerOpen) {
+									setPickerOpen(true)
+									selRef.current = emptySelection()
+								}
+								return
+							}
 							setPickerOpen((open) => !open)
 							if (pickerOpen) return
 							// Every open starts a fresh range history; a range left over
@@ -4514,8 +4618,8 @@ window.__ModuleLoader__.load({
 						},
 					}, provider === undefined
 						? t('provider.choose')
-						: (pickerOpen ? t('action.back') : t('action.send'))),
-				h('button', {
+						: (pickerOpen && !remoteMode ? t('action.back') : t('action.send'))),
+				remoteMode ? null : h('button', {
 					key: 'reload',
 					type: 'button',
 					className: 'dswc-button',
@@ -4530,13 +4634,14 @@ window.__ModuleLoader__.load({
 						}
 					},
 				}, t('action.reload')),
-				h('button', {
+				remoteMode ? null : h('button', {
 					key: 'unbind',
 					type: 'button',
 					className: 'dswc-button',
 					disabled: provider === undefined || ctx.binding.state === 'loading',
 					onClick: () => void unbind(),
 				}, t('action.rebind')),
+
 			])
 
 			// Provider reordering is within a group: the two groups are the two
@@ -4735,22 +4840,20 @@ window.__ModuleLoader__.load({
 				? undefined
 				: { flex: '0 0 auto', height: panelHeight + 'px' }
 
-			if (!state.hasBridge) {
-				return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
-					toolbar,
-					h('div', { key: 'notice', className: 'dswc-notice' }, [
-						h('p', { key: 'a' }, t('status.nobridge')),
-						h('p', { key: 'b', className: 'dswc-muted' }, t('status.nobridgeHint')),
-					]),
-				])
-			}
-
 			// The site chooser. It is also the first-run screen: the tab opens on
 			// the quote picker, and with no provider remembered the chooser is
 			// what that picker area shows until one is chosen.
+			const remoteBanner = remoteMode
+				? h('div', { key: 'remoteBanner', className: 'dswc-remoteBanner', role: 'note' }, [
+					h('strong', { key: 'title' }, t('remote.bannerTitle')),
+					h('span', { key: 'hint' }, t('remote.bannerHint')),
+				])
+				: null
+
 			if (providerOpen) {
 				return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
 					toolbar,
+					remoteBanner,
 					loginRow,
 					providerPanel,
 					toastRow,
@@ -4766,6 +4869,27 @@ window.__ModuleLoader__.load({
 			// the guest covers; the guest itself lives in a container this plugin
 			// owns at the document root (see the parking effect above).
 			if (!pickerOpen) {
+				if (remoteMode) {
+					return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
+						toolbar,
+						remoteBanner,
+						h('div', { key: 'notice', className: 'dswc-notice dswc-remoteLanding' }, [
+							h('p', { key: 'a' }, t('status.nobridge')),
+							h('p', { key: 'b', className: 'dswc-muted' }, t('status.nobridgeHint')),
+							h('p', { key: 'steps' }, t('remote.steps')),
+							h('div', { key: 'openRow', className: 'dswc-actions' }, [
+								h('button', {
+									key: 'open',
+									type: 'button',
+									className: 'dswc-button dswc-primary',
+									disabled: provider === undefined,
+									onClick: openSite,
+								}, t('remote.open')),
+							]),
+						]),
+						toastRow,
+					])
+				}
 				return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
 					toolbar,
 					loginRow,
@@ -5149,13 +5273,18 @@ window.__ModuleLoader__.load({
 							? h('pre', { key: 'preview', className: 'dswc-preview' }, preview)
 							: null,
 						h('p', { key: 'policy', className: 'dswc-muted' }, t('picker.policy')),
-						loginNotice === ''
-							? null
-							: h('p', {
-								key: 'login',
-								className: 'dswc-pickerLogin',
-								'data-login': state.login,
-							}, loginNotice),
+						remoteMode
+							? h('div', { key: 'remote', className: 'dswc-remoteBanner dswc-remoteInline', role: 'note' }, [
+								h('strong', { key: 'title' }, t('remote.bannerTitle')),
+								h('span', { key: 'steps' }, t('remote.steps')),
+							]) 
+							: (loginNotice === ''
+								? null
+								: h('p', {
+									key: 'login',
+									className: 'dswc-pickerLogin',
+									'data-login': state.login,
+								}, loginNotice)),
 						gateNote === ''
 							? null
 							: h('p', { key: 'gate', className: 'dswc-muted' }, gateNote),
@@ -5163,7 +5292,26 @@ window.__ModuleLoader__.load({
 						// there is no mode left on for the next push. 「仅填入」 keeps the
 						// primary weight: filling the composer is a text edit, and
 						// pressing Enter is the human's move.
-						h('div', { key: 'actions', className: 'dswc-actions' }, [
+						remoteMode
+							? h('div', { key: 'actions', className: 'dswc-actions' }, [
+							h('button', {
+								key: 'copy',
+								type: 'button',
+								className: 'dswc-button dswc-primary',
+								disabled: preview.trim() === '',
+								title: t('picker.hint'),
+								onClick: () => void copy(),
+							}, t('action.copyQuote')),
+							h('button', {
+								key: 'open',
+								type: 'button',
+								className: 'dswc-button',
+								disabled: provider === undefined,
+								title: t('remote.opened'),
+								onClick: openSite,
+							}, t('remote.open')),
+						])
+							: h('div', { key: 'actions', className: 'dswc-actions' }, [
 							h('button', {
 								key: 'fill',
 								type: 'button',
@@ -5187,8 +5335,7 @@ window.__ModuleLoader__.load({
 								disabled: preview.trim() === '',
 								onClick: () => void copy(),
 							}, t('action.copy')),
-						]),
-					]),
+						])					]),
 				]),
 				toastRow,
 			])
