@@ -206,9 +206,19 @@ reaches the picker, dropping in **both** modes:
 - **injected `user/message` events** — agent instructions, skill catalogs, goal
   rounds, time context, compaction checkpoints, team and webhook deliveries,
   which DSH records as user messages but which you never typed. Only events whose
-  `source.kind` is `user` (your turns) or `user-question-reply` (your answers to
-  the agent) are treated as yours,
+  `source.kind` is `user` (your turns) are treated as yours. On DSH 0.3 an answer
+  to the agent's question is recorded as an `ask_user_question` tool result; the
+  plugin turns that back into an answer row in the turn that asked instead of
+  dropping it or listing it as a raw tool result,
 - approval records, request headers, model and sandbox selections.
+
+**What rc.4 changed in the log.** A tool call exists twice on disk (in the
+assistant message and as `tool/call`); only the standalone record is listed.
+Compaction and image offload also write *replacement* events
+(`surfaceOp: {op:'replace', …}`) beside the original transcript; those are
+model-input copies, not new turns, so the picker quotes only append-origin
+events. Compaction summaries may be a content-block array or an old string, and
+both are read. Tool-call blocks in logs that predate `tool/call` still appear.
 
 **What is off by default.** The model's private reasoning blocks, tool calls and
 tool results are **not** offered until you turn on the advanced switch. A todo
@@ -219,9 +229,13 @@ on screen, so it is offered by default.
 
 - `bindings.json` — DSH Session id → provider → conversation URL. No message
   content, ever.
-- `sessions/<provider>.json` — each site's login state (its site storage and
-  non-HttpOnly cookie string), so you stay signed in. These are **credentials**;
-  treat the directory as you would a browser profile.
+- `sessions/<provider>.json` — a browser-state snapshot (the site's own
+  `localStorage` and readable cookie string), version 3. It is labelled
+  honestly: `login` is `account`, `anonymous`, or `unknown`, and `trusted` is
+  true only for an explicit account state. A site that issues visitor tokens to
+  everyone is `anonymous` even though it has tokens. An anonymous or unknown
+  snapshot never replaces a saved `account` snapshot. These files are still
+  **credentials**; treat the directory as you would a browser profile.
 
 **No telemetry.** The plugin makes no network request of its own. The only
 traffic is each site talking to itself inside its own guest.
@@ -238,12 +252,29 @@ URL patterns are best-effort and will need updates when a site redesigns. A
 broken selector means the panel says it could not find the composer; it never
 falls back to synthetic events that would look even more like a script.
 
-**HttpOnly cookies cannot be restored.** The DSH Host runs as a separate Node
+**Snapshots are not a full cookie jar.** The DSH Host runs as a separate Node
 child process, not inside Electron, so the plugin cannot reach Electron's cookie
-store. It can only read `document.cookie` from inside the guest, and HttpOnly
-cookies are invisible there by design. Sites that keep a bearer token in
-`localStorage` restore cleanly; sites that keep their credential in an HttpOnly
-cookie will ask for a login again after each restart.
+store. It can only read `document.cookie` from inside the guest; HttpOnly
+cookies, and the original cookie's `HttpOnly`, `Secure`, `SameSite` and exact
+expiry attributes, cannot be captured or replayed through it. Restorable values
+are rewritten with `path=/` on the provider's origin before the page is reloaded
+once. A snapshot labelled `account` only means the page explicitly reported a
+non-guest login in this run — it does not promise that a later launch can
+restore HttpOnly credentials. If the site's own flags cannot be read, the panel
+says the sign-in state is unknown rather than claiming you are signed in.
+
+**One shared browser guest per provider, one owner at a time.** Each provider
+has one guest partition for the run so a login is not repeated per Session.
+Only the visible foreground tab body may drive, navigate, observe or bind that
+guest. DSH 0.3 keeps hidden Session bodies mounted, so the plugin tracks their
+ownership explicitly, fences late async replies, and hands the guest to another
+visible pane when the foreground one hides. A conversation that was present
+when a Session took over the guest is never adopted automatically; an unowned
+conversation created by the Session can be bound after it settles, and a
+conversation owned by another Session is refused (HTTP 409) and shown as a
+foreign binding. 「解除绑定」 forgets only the current Session's binding on the
+current provider and returns to the site's home; other providers and Sessions
+are untouched.
 
 **The guest partition is per-run.** The shell hands out a process-lifetime
 session partition and the plugin cannot ask for a persistent one. Login survival
@@ -310,6 +341,11 @@ Bindings are stored as version 2:
 ```
 
 Version 1 (a bare DeepSeek conversation id per Session) is read on migration.
+References are trimmed and URLs lose their fragment before storage and
+lookup. `POST binding` answers `{ ok:true, status:'written'|'unchanged' }` for an
+accepted write, `400` for a missing id/reference, and `409` with
+`ownerSessionId` when another Session already owns that conversation on the
+same provider. A refusal is never cached as a success.
 
 **Browser half** (`lib/client.js`, exports `./client`) registers the sidebar tab
 type and its body. The `PROVIDERS` table lives there.
@@ -324,7 +360,12 @@ and whose `partition` is the issued one.
 the document, so a slot-owned guest would reload on every tab switch. The
 elements live in a container the plugin owns at the document root; the panel body
 only measures its rectangle. Each provider's guest is created lazily and kept in
-that shared container; only the active one is shown.
+that shared container; only the active one is shown. Each mounted body owns a
+private `ctx` (Session, provider, binding, epoch, adoption rules); the foreground
+is handed over explicitly, so the hidden retained bodies of DSH 0.3 cannot drive
+or bind the shared guest. The plugin releases every desktop lease when the plugin
+is disposed; the desktop shell also releases the window's leases on navigation,
+renderer exit or window destruction.
 
 **Why a conversation works.** The plugin stores the settled URL of the guest
 when it matches one of that provider's conversation patterns. Restoring is a
@@ -349,8 +390,9 @@ two still match.
 After editing `src/`, run `npm run build` and commit both trees.
 
 The tests that render are `test/render.test.mjs`, `test/picker-dom.test.mjs`,
-`test/list-height.test.mjs` and `test/layout.test.mjs`. They skip without local
-React/jsdom; `npm run check:render` installs those into a git-ignored `.tools/`.
+`test/list-height.test.mjs`, `test/layout.test.mjs` and
+`test/guest-lifecycle.test.mjs`. They skip without local React/jsdom;
+`npm run check:render` installs those into a git-ignored `.tools/`.
 
 ```
 src/index.js          host half    -> lib/index.js
