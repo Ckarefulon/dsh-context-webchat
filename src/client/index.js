@@ -389,6 +389,7 @@ window.__ModuleLoader__.load({
 			'status.foreign': '这个 {provider} 对话属于另一个 DSH 会话——请新建对话以开始当前会话',
 			'status.restoring': '正在回到当前会话的 {provider} 对话…',
 			'status.stale': '填入过程中面板已切换，本次没有发送。',
+			'status.notBound': '网页当前不在当前会话绑定的对话里，所以没有填入。请刷新网页或点「解除绑定」重新开始。',
 			'status.unbound': '未绑定 —— 在 {provider} 里发出第一条消息后自动绑定',
 			'login.account': '已登录该站点。',
 			'login.guest': '该站点当前是匿名访客会话，不是已登录账号；需要账号功能请在页面内登录。',
@@ -501,6 +502,7 @@ window.__ModuleLoader__.load({
 			'status.foreign': 'This {provider} conversation belongs to another DSH session — open a new conversation to start this one',
 			'status.restoring': 'Returning to this session\'s {provider} conversation…',
 			'status.stale': 'The panel changed while filling; nothing was sent.',
+			'status.notBound': 'The site is not showing this session\'s own conversation anymore, so nothing was filled. Use Reload or Unbind to start over.',
 			'status.unbound': 'Unbound — binds automatically after the first message is sent in {provider}',
 			'login.account': 'Signed in to this site.',
 			'login.guest': 'This site currently has an anonymous guest session, not a signed-in account. Sign in on the page to use account features.',
@@ -2918,6 +2920,12 @@ window.__ModuleLoader__.load({
 			const provider = providerById(ctx?.providerId ?? activeProvider)
 			if (provider === undefined || record === undefined || record === null) return { ok: false, error: 'no-provider' }
 			if (ctx !== null && ctx !== undefined && (!isOwner(ctx) || record !== guest)) return { ok: false, error: 'stale' }
+			if (ctx !== null && ctx !== undefined && ctx.boundRef !== null) {
+				// Never fill into a different conversation: the page may have moved to
+				// someone else's chat while the picker was open.
+				const here = conversationRefOf(provider, safeUrl(record.element))
+				if (here !== ctx.boundRef) return { ok: false, error: 'not-bound', boundRef: ctx.boundRef }
+			}
 			const wantSend = options.send === true
 			if (wantSend) {
 				const gate = sendGate()
@@ -4206,6 +4214,8 @@ window.__ModuleLoader__.load({
 						if (pushingCtx.disposed || pushingCtx.epoch !== pushingEpoch) return
 						if (result.error === 'stale') {
 							setToast(t('status.stale'))
+						} else if (result.error === 'not-bound') {
+							setToast(t('status.notBound'))
 						} else if (result.error === 'too-fast') {
 							setToast(format(t('toast.tooFast'), {
 								seconds: Math.max(1, Math.ceil(Number(result.waitMs ?? 0) / 1000)),
