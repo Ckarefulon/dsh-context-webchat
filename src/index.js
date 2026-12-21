@@ -1049,39 +1049,40 @@ export function deleteBinding(dshSessionId, provider) {
 //#region guest session snapshot
 
 /**
- * Guess what kind of session a snapshot describes, from the tokens inside it.
+/**
+ * Which kind of browser state a snapshot holds, as far as can be honestly
+ * known.
  *
- * This is deliberately conservative: it only answers `guest` or `account` when
- * a JWT in the cookie string or storage carries an explicit boolean
- * `is_guest` claim, and says `unknown` for every other shape. DeepSeek and
- * several other sites keep opaque tokens, so for them the answer stays
- * `unknown` and no policy is inferred from it.
+ * - `account`: an explicit account sign-in was observed. For GLM that is its
+ *   own user store reporting `userInfo.is_guest === false`; an explicit claim
+ *   may also be recorded by the saver.
+ * - `anonymous`: an explicit guest / logged-out flag was observed. GLM hands
+ *   every logged-out visitor *guest* JWTs and a real-looking `login` button
+ *   text, so token presence alone is never evidence of a login.
+ * - `unknown`: the site exposes no reliable signal we understand.
  *
- * The distinction matters because many sites (GLM among them) hand every
- * logged-out visitor a pair of *guest* JWTs. A snapshot holding those is not
- * a login, and must never replace a snapshot that holds a real account token:
- * that is how a working login was silently downgraded to a guest session.
- * @param storage - `[key, value]` pairs.
- * @param cookie - cookie string.
- * @returns `'account' | 'guest' | 'unknown'`.
+ * Never infer "logged in" from the mere presence of a token. A JWT's
+ * `is_guest` claim is consulted when it is unambiguous (all inspected tokens
+ * agree); opaque tokens, DeepSeek's `userToken`, and mixed payloads stay
+ * `unknown`.
+ * @param storage - `[key, value]` pairs from the page's localStorage.
+ * @param cookie - the page's `document.cookie` (or richer cookie list joined).
+ * @returns `'account' | 'anonymous' | 'unknown'`.
  */
 export function classifyGuestState(storage, cookie) {
-  let account = false
-  let guest = false
+  let account = 0
+  let anonymous = 0
   const inspect = (text) => {
     if (typeof text !== 'string' || text.indexOf('.') === -1) return
     const candidates = text.match(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g) ?? []
     for (const token of candidates) {
       try {
-        const part = token.split('.')[1]
-        const claims = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'))
+        const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
         if (typeof claims !== 'object' || claims === null) continue
-        if (claims.is_guest === true) guest = true
-        else if (claims.is_guest === false) account = true
-        else if (typeof claims.role === 'string' && claims.role !== '' && claims.role !== 'guest') account = true
-        else if (claims.guest === true) guest = true
+        if (claims.is_guest === true || claims.guest === true) anonymous += 1
+        else if (claims.is_guest === false || claims.guest === false) account += 1
       } catch {
-        // Not a JWT payload; keep looking.
+        // Not a JWT payload; the token may be opaque.
       }
     }
   }
@@ -1090,45 +1091,68 @@ export function classifyGuestState(storage, cookie) {
     if (!Array.isArray(pair) || typeof pair[1] !== 'string') continue
     if (/token|auth|jwt|session|ticket/i.test(String(pair[0]))) inspect(pair[1])
   }
-  if (account && !guest) return 'account'
-  if (guest && !account) return 'guest'
+  if (account > 0 && anonymous === 0) return 'account'
+  if (anonymous > 0 && account === 0) return 'anonymous'
   return 'unknown'
+}
+
+/** @param value - anything. @returns one of the three login kinds. */
+export function normalizeLoginKind(value) {
+  return value === 'account' || value === 'anonymous' || value === 'unknown' ? value : ''
 }
 
 /**
  * Persist one guest's own storage and cookie string.
+ *
+ * This is an honest snapshot, not a login claim. A page that only reports
+ * itself anonymous is still stored (its preferences and guest conversation
+ * may be useful during this run) but marked `anonymous`/`trusted:false` so
+ * the UI can say so. An explicit anonymous snapshot must never replace one
+ * recorded as a real account: that is how a working login was silently
+ * downgraded to a guest session. Unknown never overrides account either.
  * @param storage - `[key, value]` pairs from the guest's localStorage.
  * @param cookie - the guest's `document.cookie`.
  * @param provider - provider id; defaults to DeepSeek for the legacy route.
- * @returns the snapshot that was written.
+ * @param info - optional `{ login, trusted, siteUrl, userAgent }` observed by
+ *   the saver. `login` without a value falls back to token inspection.
+ * @returns the snapshot that is effective after the call (`kept:true` when an
+ *   existing account snapshot was protected).
  */
-export function saveGuestSession(storage, cookie, provider = 'deepseek') {
+export function saveGuestSession(storage, cookie, provider = 'deepseek', info = {}) {
   const id = safeProviderId(provider) || 'deepseek'
+  const pairs = Array.isArray(storage)
+    ? storage.filter((pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string')
+    : []
+  const cookieText = typeof cookie === 'string' ? cookie : ''
+  if (pairs.length === 0 && cookieText === '') {
+    const empty = { version: 3, provider: id, storage: [], cookie: '', login: 'unknown', trusted: false }
+    writeJsonFile(sessionFile(id), empty)
+    return empty
+  }
+  const inspected = classifyGuestState(pairs, cookieText)
+  const reported = normalizeLoginKind(info?.login)
+  // Explicit page state wins; a token inspection can only downgrade an
+  // "account" guess to anonymous, never promote anonymous to account.
+  let login = reported || inspected
+  if (reported === 'account' && inspected === 'anonymous') login = 'anonymous'
+  if (reported === 'unknown') login = inspected
+  const trusted = login === 'account'
   const snapshot = {
-    version: 2,
+    version: 3,
     provider: id,
     savedAt: new Date().toISOString(),
-    storage: Array.isArray(storage)
-      ? storage.filter(
-        (pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string',
-      )
-      : [],
-    cookie: typeof cookie === 'string' ? cookie : '',
+    login,
+    trusted,
+    storage: pairs,
+    cookie: cookieText,
+    // Non-secret provenance, useful to tell which page/UA the state belongs to.
+    siteUrl: typeof info?.siteUrl === 'string' ? info.siteUrl : '',
+    userAgent: typeof info?.userAgent === 'string' ? info.userAgent : '',
+    cookies: { readable: cookieText !== '', httpOnly: 'not-visible-to-page' },
   }
   const previous = loadGuestSession(id)
-  if (previous !== null
-    && classifyGuestState(previous.storage, previous.cookie) === 'account'
-    && classifyGuestState(snapshot.storage, snapshot.cookie) === 'guest') {
-    // Never let a site's anonymous visitor tokens overwrite a real account
-    // login. Report the snapshot that is still effective.
-    return {
-      version: 2,
-      provider: id,
-      savedAt: previous.savedAt ?? null,
-      storage: previous.storage,
-      cookie: previous.cookie,
-      kept: true,
-    }
+  if (previous !== null && previous.login === 'account' && login !== 'account') {
+    return { ...previous, kept: true, attemptedLogin: login }
   }
   writeJsonFile(sessionFile(id), snapshot)
   return snapshot
@@ -1158,8 +1182,23 @@ export function loadGuestSession(provider = 'deepseek') {
     : []
   const cookie = typeof snapshot.cookie === 'string' ? snapshot.cookie : ''
   if (storage.length === 0 && cookie === '') return null
-  const result = { storage, cookie }
-  if (typeof snapshot.savedAt === 'string') result.savedAt = snapshot.savedAt
+  // Version 2 snapshots are login state from older releases. None of them
+  // carries a verified login kind, so be honest: inspect what can be inspected
+  // and keep the rest as `unknown` instead of showing a green "logged in".
+  const savedLogin = normalizeLoginKind(snapshot.login)
+  const login = savedLogin || classifyGuestState(storage, cookie)
+  const result = {
+    storage,
+    cookie,
+    version: typeof snapshot.version === 'number' ? snapshot.version : 2,
+    provider: typeof snapshot.provider === 'string' ? snapshot.provider : safeProviderId(provider) || 'deepseek',
+    savedAt: typeof snapshot.savedAt === 'string' ? snapshot.savedAt : null,
+    login,
+    trusted: snapshot.trusted === true && login === 'account',
+  }
+  if (typeof snapshot.siteUrl === 'string' && snapshot.siteUrl !== '') result.siteUrl = snapshot.siteUrl
+  if (typeof snapshot.userAgent === 'string' && snapshot.userAgent !== '') result.userAgent = snapshot.userAgent
+  if (snapshot.cookies !== undefined && snapshot.cookies !== null) result.cookies = snapshot.cookies
   return result
 }
 
@@ -1591,9 +1630,12 @@ export function apply(ctx) {
       const saved = loadGuestSession(provider)
       json(res, 200, {
         ok: true,
-        provider,
+        provider: provider,
         storage: saved === null ? [] : saved.storage,
         cookie: saved === null ? '' : saved.cookie,
+        savedAt: saved === null ? null : saved.savedAt,
+        login: saved === null ? 'unknown' : saved.login,
+        trusted: saved === null ? false : saved.trusted,
       })
     },
   }), 'context-webchat: session restore route')
@@ -1612,13 +1654,19 @@ export function apply(ctx) {
         json(res, 400, { ok: false, error: 'a provider id is required' })
         return
       }
-      const snapshot = saveGuestSession(body.storage, body.cookie, provider)
+      const snapshot = saveGuestSession(body.storage, body.cookie, provider, {
+        login: body.login,
+        siteUrl: body.siteUrl,
+        userAgent: body.userAgent,
+      })
       json(res, 200, {
         ok: true,
         provider,
         storage: snapshot.storage.length,
         cookie: snapshot.cookie !== '',
         kept: snapshot.kept === true,
+        login: snapshot.login,
+        trusted: snapshot.trusted === true,
       })
     },
   }), 'context-webchat: session save route')

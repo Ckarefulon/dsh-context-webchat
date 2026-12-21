@@ -386,7 +386,14 @@ window.__ModuleLoader__.load({
 			'toast.hourlyLimit': '一小时内已发 {count} 条，为了不让账号看起来像脚本，请等 {minutes} 分钟。',
 			'toast.noNative': '这个桌面版本没有提供原生输入通道，所以没有代你输入 —— 请复制内容后自己粘贴发送。',
 			'status.bound': '已绑定 {provider} 会话',
+			'status.foreign': '这个 {provider} 对话属于另一个 DSH 会话——请新建对话以开始当前会话',
+			'status.restoring': '正在回到当前会话的 {provider} 对话…',
+			'status.stale': '填入过程中面板已切换，本次没有发送。',
 			'status.unbound': '未绑定 —— 在 {provider} 里发出第一条消息后自动绑定',
+			'login.account': '已登录该站点。',
+			'login.guest': '该站点当前是匿名访客会话，不是已登录账号；需要账号功能请在页面内登录。',
+			'login.protected': '匿名访客状态没有覆盖已保存的账号登录；请刷新页面或重新登录。',
+			'login.unknown': '无法确认该站点的登录状态；你填入的内容会以当前浏览器会话发送给站点。',
 			'status.nobridge': '当前环境没有桌面浏览器通道，无法嵌入真实网页版。',
 			'status.nobridgeHint': '请在 DSH 桌面版里使用；`dsh web` 之类的普通网页 profile 不带这个通道。',
 			'status.failed': '嵌入失败：{error}',
@@ -394,7 +401,7 @@ window.__ModuleLoader__.load({
 			'toast.filled': '已填入 {provider} 输入框（{count} 字），请手动按 Enter 发送。',
 			'toast.nocomposer': '没找到 {provider} 的输入框，请先在网页里打开一个对话。',
 			'toast.copied': '已复制到剪贴板。',
-			'toast.rebound': '已解除绑定，下次打开将新建对话。',
+			'toast.rebound': '已解除绑定，页面回到首页，接下来的新对话会绑定到当前会话。',
 			'provider.choose': '选择聊天站点',
 			'provider.title': '聊天站点',
 			'provider.hint': '每个站点独立登录、独立绑定。↑↓ 调整顺序，点分组标题折叠。',
@@ -491,7 +498,14 @@ window.__ModuleLoader__.load({
 			'toast.hourlyLimit': '{count} sends in the last hour. So this account does not look like a script, wait {minutes} minutes.',
 			'toast.noNative': 'This desktop build exposes no native input channel, so nothing was typed for you — copy the text and paste it yourself.',
 			'status.bound': 'Bound to a {provider} conversation',
+			'status.foreign': 'This {provider} conversation belongs to another DSH session — open a new conversation to start this one',
+			'status.restoring': 'Returning to this session\'s {provider} conversation…',
+			'status.stale': 'The panel changed while filling; nothing was sent.',
 			'status.unbound': 'Unbound — binds automatically after the first message is sent in {provider}',
+			'login.account': 'Signed in to this site.',
+			'login.guest': 'This site currently has an anonymous guest session, not a signed-in account. Sign in on the page to use account features.',
+			'login.protected': 'An anonymous guest state was not allowed to replace your saved account login. Reload or sign in again on the page.',
+			'login.unknown': 'Sign-in state is unknown for this site. Whatever you enter is sent to the site as this browser session.',
 			'status.nobridge': 'No desktop browser channel here, so the real web app cannot be embedded.',
 			'status.nobridgeHint': 'Use the DSH desktop app; a plain `dsh web` profile does not carry this channel.',
 			'status.failed': 'Embedding failed: {error}',
@@ -499,7 +513,7 @@ window.__ModuleLoader__.load({
 			'toast.filled': 'Filled the {provider} composer ({count} chars) — press Enter yourself to send.',
 			'toast.nocomposer': 'No {provider} composer found. Open a conversation in the page first.',
 			'toast.copied': 'Copied to the clipboard.',
-			'toast.rebound': 'Binding cleared; the next visit starts a new conversation.',
+			'toast.rebound': 'Binding cleared; the page went to its home so the next conversation starts fresh.',
 			'provider.choose': 'Choose a chat site',
 			'provider.title': 'Chat sites',
 			'provider.hint': 'Each site has its own login and its own binding. ↑↓ reorders; click a group title to fold it.',
@@ -639,75 +653,136 @@ window.__ModuleLoader__.load({
 
 		//#region guest plumbing
 
-		/** Every live guest, keyed by provider id: one login per site. */
+		/**
+		 * The browser guests, one per provider: a site's login is shared by every
+		 * DSH Session showing that site, while each Session's binding picks which
+		 * conversation that shared guest is navigated to.
+		 *
+		 * DSH 0.3 keeps a hidden Session's sidebar subtree mounted (`keepMounted`)
+		 * and can show two panes side by side, so several panel bodies exist at
+		 * once. Ownership is therefore explicit: each body owns a React-lifetime
+		 * `context`, only the foreground context may drive {@link guest}, and every
+		 * asynchronous step is fenced by that context's generation so a late reply
+		 * for a Session the user already left can never navigate or bind anything.
+		 */
+		/** Live guests, keyed by provider id. */
 		const guests = new Map()
-		/** The guest of the provider the panel is showing, or null. */
+		/** The guest currently attached to the foreground overlay, or null. */
 		let guest = null
-		/** The provider id {@link guest} belongs to, or null. */
+		/** Provider id of {@link guest}, or null. */
 		let activeProvider = null
 		/** In-flight reservations, so concurrent callers share one attempt. */
 		const acquiring = new Map()
-		/** Why the active guest could not be created, or ''. */
-		let failure = ''
-		/** The DSH Session the guest is currently following. */
-		let activeSessionId = undefined
-		/** The last URL observed, so a binding is only taken from a settled URL. */
-		let lastSeenUrl = ''
-		/** The last URL this plugin asked the active guest for, honoured at `dom-ready`. */
-		let lastRequestedUrl = ''
-		/** True while the picker is open; the guest hides behind it. */
-		let overlaySuppressed = false
-		/** Subscribers told when the binding state changes. */
-		const watchers = new Set()
-		/** Session/provider/conversation triples already written, so polling does not rewrite. */
-		const boundPairs = new Set()
-		/**
-		 * The one on-screen panel that currently owns the shared guest, or null.
-		 *
-		 * DSH 0.3 keeps a hidden Session's Sidebar subtree mounted (`keepMounted`),
-		 * so several tab bodies can exist at the same time. Only the visible one
-		 * may drive the guest, observe its URL, or claim a conversation; otherwise
-		 * a background body would navigate the guest to its own conversation and
-		 * bind whatever it saw to the wrong DSH Session.
-		 * `{ token, sessionId, providerId, seq, suppressed }`.
-		 * @type {{ token: object, sessionId: string, providerId: string, seq: number, suppressed: boolean }|null}
-		 */
+		/** Bumped when the plugin is disposed; pending reservations release on mismatch. */
+		let lifecycle = 0
+		/** Applied panel contexts currently registered by mounted bodies. */
+		const contexts = new Set()
+		/** Active contexts in the order they last became foreground. */
+		const activeOrder = []
+		/** The one context that may drive the shared overlay right now, or null. */
 		let activeContext = null
-		/** Monotonic claim counter, so a stale async follow can recognise itself. */
-		let contextSeq = 0
-		/** True while the active panel is reading or looking up its binding. */
-		let reconciling = false
-		/**
-		 * What the active panel's binding currently is, or null before it is known.
-		 * `{ status: 'bound'|'unbound'|'foreign', sessionId, providerId, conversationId, ownerSessionId, foreignRef? }`
-		 */
-		let bindingState = null
+		/** Notify every subscriber that the guest or binding state changed. */
+		const watchers = new Set()
+		/** Session\0provider\0ref triples confirmed by the host; a write cache only. */
+		const boundPairs = new Set()
+		/** Pending coalesced notify, so a burst of events re-renders once. */
+		let notifyQueued = false
+		/** Whether the coalesced notify should also re-run the parking effect. */
+		let notifyOwnership = false
 
-		/** @returns a snapshot of the guest state for the UI. */
-		function guestState() {
+		/** @returns a fresh, unregistered panel context. */
+		function createContext() {
 			return {
-				ready: guest !== null,
-				failure,
-				hasBridge: hasBridge(),
-				provider: activeProvider,
+				active: false,
+				disposed: false,
+				detached: true,
+				wantedVisible: false,
+				sessionId: '',
+				providerId: null,
+				suppressed: false,
+				epoch: 0,
+				flow: 0,
+				reconcilePromise: null,
+				failure: '',
+				/** Own binding for this Session on this provider, or null. */
+				boundRef: null,
+				/**
+				 * True when this context has just taken the shared guest over (or
+				 * changed Session/provider), so whatever conversation is on screen
+				 * arrived with the guest or was restored by the site. It is not this
+				 * context's to adopt until the context itself starts a new chat.
+				 */
+				needsOpeningGuard: true,
+				/**
+				 * Refs this context must never adopt: conversations that already
+				 * existed when it arrived, and conversations the host refused
+				 * because another Session owns them. Map<ref, { owner, conflict }>.
+				 */
+				blockedRefs: new Map(),
+				/** What the guest is showing right now for this context. */
+				binding: { state: 'loading', providerId: null, conversationId: null },
+				/** A navigation this context asked for and has not seen land yet. */
+				expecting: null,
+				expectAt: 0,
+				/** Last URL read by the settle check (never cleared by navigation events). */
+				lastSeenUrl: '',
+				/** Conversation ref currently being looked up/bound, or null. */
+				observing: null,
+				/** A first real page after takeover that must not be adopted. */
+				openingPending: false,
+				/** Ref seen at takeover, if it was a conversation URL. */
+				openingRef: undefined,
 			}
 		}
 
-		/** Notify every subscriber that the guest state changed. */
-		function notify() {
+		/** @returns whether `ctx` is the foreground owner of the shared guest. */
+		function isOwner(ctx) {
+			return ctx !== null && ctx !== undefined && activeContext === ctx && ctx.active === true && ctx.disposed !== true
+		}
+
+		/** @returns whether a provider id is still wanted by the foreground context. */
+		function providerWanted(providerId) {
+			return activeContext !== null && activeContext.active === true
+				&& activeContext.providerId === providerId && activeContext.disposed !== true
+		}
+
+		/** @returns whether `ctx` is still the same foreground owner at `epoch`. */
+		function stillOwner(ctx, epoch, providerId) {
+			return isOwner(ctx) && ctx.epoch === epoch && ctx.providerId === providerId
+		}
+
+		/**
+		 * @returns a snapshot of one panel's guest state for rendering. Pure read:
+		 * safe during render and in the server-render fallback with no bridge.
+		 */
+		function guestState(ctx) {
+			const record = ctx !== undefined && ctx.providerId !== null ? guests.get(ctx.providerId) : undefined
+			return {
+				ready: ctx !== undefined && isOwner(ctx) && guest !== null && guest.providerId === ctx.providerId,
+				failure: ctx?.failure ?? '',
+				hasBridge: hasBridge(),
+				provider: ctx?.providerId ?? null,
+				login: record?.login ?? 'unknown',
+				ignoredGuestSnapshot: record?.ignoredGuestSnapshot === true,
+			}
+		}
+
+		/**
+		 * Tell subscribers something changed.
+		 * @param event - `{ ownership: true }` when the foreground/guest changed;
+		 *   other notifications only refresh status and binding text.
+		 */
+		function notify(event = {}) {
 			diag.notify += 1
 			diagEvent('notify', { n: diag.notify })
 			for (const watcher of [...watchers]) {
 				try {
-					watcher()
+					watcher(event)
 				} catch (error) {
 					// A broken subscriber must not stop the others.
 				}
 			}
 		}
-
-		/** A pending coalesced notify, so a burst of events re-renders once. */
-		let notifyQueued = false
 
 		/**
 		 * Counters for the diagnostics route.
@@ -826,12 +901,15 @@ window.__ModuleLoader__.load({
 		 * poll), and each one re-rendered the whole panel. Coalescing them keeps a
 		 * burst from being a burst of renders — which is what a flicker is.
 		 */
-		function notifySoon() {
+		function notifySoon(event = {}) {
 			if (notifyQueued) return
 			notifyQueued = true
+			if (event.ownership === true) notifyOwnership = true
 			queueMicrotask(() => {
 				notifyQueued = false
-				notify()
+				const ownership = notifyOwnership
+				notifyOwnership = false
+				notify(ownership ? { ownership: true } : {})
 			})
 		}
 
@@ -912,6 +990,9 @@ window.__ModuleLoader__.load({
 				'.dswc-toolbar{box-sizing:border-box;display:flex;align-items:center;gap:6px;height:38px;padding:0 8px;border-bottom:.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.24));flex:none}',
 				'.dswc-status{font-size:11px;line-height:1;color:var(--dsw-alias-label-tertiary,#adb2b8)}',
 				'.dswc-status[data-state="bound"]{color:#2ea043}',
+				'.dswc-status[data-state="foreign"]{color:#d29922}',
+				'.dswc-loginNotice{flex:0 0 auto;padding:4px 8px;font-size:11px;line-height:1.4;border-bottom:.5px solid var(--dsw-alias-border-l4,rgba(128,128,128,.2));color:var(--dsw-alias-label-secondary,#8b949e);overflow-wrap:anywhere}',
+				'.dswc-loginNotice[data-login="anonymous"]{color:#b08800}',
 				'.dswc-status[data-state="error"]{color:#d1242f}',
 				'.dswc-gap{flex:1 1 auto}',
 				'.dswc-button{font:inherit;font-size:11px;padding:3px 8px;border-radius:var(--dsw-radius-sm,8px);border:1px solid var(--dsw-alias-border-l4,rgba(128,128,128,.35));background:transparent;color:inherit;cursor:pointer;white-space:nowrap}',
@@ -1096,13 +1177,17 @@ window.__ModuleLoader__.load({
 		function overlayContainer() {
 			ensureStyle()
 			const existing = document.querySelector('[' + OVERLAY_ATTR + ']')
-			if (existing !== null && existing !== undefined) return existing
+			if (existing !== null && existing !== undefined) {
+				overlayContainerState = existing
+				return existing
+			}
 			const box = document.createElement('div')
 			box.setAttribute(OVERLAY_ATTR, '')
 			// Hidden at birth so there is never a frame where it is in the document
 			// and visible but not yet sized.
 			box.style.display = 'none'
 			document.body.appendChild(box)
+			overlayContainerState = box
 			return box
 		}
 
@@ -1114,9 +1199,11 @@ window.__ModuleLoader__.load({
 		 * flicker. Any redundant pass over the parking code must therefore be a
 		 * no-op rather than a hide/show cycle.
 		 */
-		function hideOverlay() {
-			if (guest === null) return
-			if (guest.container.style.display === 'none') {
+		function hideOverlay(record = guest) {
+			if (record === null) return
+			const box = record.container
+			if (box === null || box === undefined) return
+			if (box.style.display === 'none') {
 				diag.skipped += 1
 				return
 			}
@@ -1127,7 +1214,7 @@ window.__ModuleLoader__.load({
 			// here that can plausibly block the window, and a report of "it freezes
 			// when I open the picker" has to be attributable to a specific step.
 			const t0 = Date.now()
-			guest.container.style.display = 'none'
+			box.style.display = 'none'
 			const ms = Date.now() - t0
 			diag.lastHideMs = ms
 			if (ms > 4) diagEvent('hide:slow', { ms })
@@ -1143,9 +1230,11 @@ window.__ModuleLoader__.load({
 		 * "the whole page flashes" was. Geometry first, visibility last.
 		 * @param rect - the slot area, in viewport coordinates.
 		 */
-		function showOverlay(rect) {
-			if (guest === null) return
-			const style = guest.container.style
+		function showOverlay(rect, record = guest) {
+			if (record === null) return
+			const box = record.container
+			if (box === null || box === undefined) return
+			const style = box.style
 			// A zero-sized rectangle is a pane that has not been laid out yet;
 			// parking on it would show a sliver, so wait for the next pass.
 			if (!(rect.width > 0) || !(rect.height > 0)) return
@@ -1212,12 +1301,13 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * Suppress or release the guest while the picker is open.
+		 * Suppress or release the guest while its context's picker is open.
+		 * @param ctx - panel context.
 		 * @param value - whether the picker is showing.
 		 */
-		function setOverlaySuppressed(value) {
-			overlaySuppressed = value
-			if (value) hideOverlay()
+		function setOverlaySuppressed(ctx, value) {
+			ctx.suppressed = value === true
+			if (ctx.suppressed) hideOverlay()
 		}
 
 		/**
@@ -1237,7 +1327,12 @@ window.__ModuleLoader__.load({
 				const storage = Array.isArray(payload.storage) ? payload.storage : []
 				const cookie = typeof payload.cookie === 'string' ? payload.cookie : ''
 				if (storage.length === 0 && cookie === '') return null
-				return { storage, cookie }
+				return {
+					storage,
+					cookie,
+					savedAt: typeof payload.savedAt === 'string' ? payload.savedAt : '',
+					login: typeof payload.login === 'string' ? payload.login : 'unknown',
+				}
 			} catch (error) {
 				return null
 			}
@@ -1252,10 +1347,39 @@ window.__ModuleLoader__.load({
 		 * @param element - the live webview.
 		 * @returns the guest state as JSON text.
 		 */
-		function readGuestState(element) {
-			return element.executeJavaScript(
-				'JSON.stringify({ storage: Object.keys(localStorage).map(function (key) { return [key, localStorage.getItem(key)] }), cookie: document.cookie })',
-			)
+		function readGuestState(element, provider) {
+			// The login kind is page knowledge, not something the host can know:
+			// GLM's Vue store (and the next.site-style `__appKit` used by several
+			// CN sites) exposes whether the resolved user is anonymous. When a site
+			// exposes nothing recognisable the answer stays `unknown`, and unknown is
+			// preserved rather than treated as either a login or a guest.
+			const probe = [
+				'(function () {',
+				' var out = { storage: [], cookie: "", isGuest: null };',
+				' try { for (var i = 0; i < localStorage.length; i += 1) { var k = localStorage.key(i); out.storage.push([k, localStorage.getItem(k)]); } } catch (error) {}',
+				' try { out.cookie = String(document.cookie || ""); } catch (error) {}',
+				' try {',
+				'  var root = document.querySelector("#app") || document.body;',
+				'  var app = root && root.__vue_app__;',
+				'  var pinia = app && app.config && app.config.globalProperties && app.config.globalProperties.$pinia;',
+				'  var stores = pinia && pinia._s;',
+				'  if (stores && typeof stores.get === "function") {',
+				'   var user = stores.get("user");',
+				'   var st = user && user.$state;',
+				'   var info = st && st.userInfo;',
+				'   if (info && typeof info === "object") {',
+				'    if (typeof info.is_guest === "boolean") out.isGuest = info.is_guest;',
+				'    else if (typeof info.isGuest === "boolean") out.isGuest = info.isGuest;',
+				'    else if (st.hasResolvedUser === true && st.isShowLogin === true) out.isGuest = true;',
+				'    else if (st.hasResolvedUser === true && st.isShowLogin === false && info && String(info.phone || "") !== "") out.isGuest = false;',
+				'   }',
+				'  }',
+				' } catch (error) {}',
+				' return JSON.stringify(out);',
+				' })()',
+			].join('\n')
+			void provider
+			return element.executeJavaScript(probe)
 		}
 
 		/**
@@ -1269,12 +1393,13 @@ window.__ModuleLoader__.load({
 				+ ' var storage = Array.isArray(state.storage) ? state.storage : [];'
 				+ ' for (var i = 0; i < storage.length; i++) { try { localStorage.setItem(storage[i][0], storage[i][1]) } catch (error) {} }'
 				+ " if (typeof state.cookie === 'string' && state.cookie !== '') {"
-				+ " var parts = state.cookie.split('; ');"
+				+ " var parts = state.cookie.split(/;\\s*/);"
 				+ ' for (var j = 0; j < parts.length; j++) {'
 				+ ' var pair = parts[j];'
 				+ " if (pair.indexOf('=') === -1) continue;"
-				+ " try { document.cookie = pair + '; path=/' } catch (error) {}"
+				+ " try { var eq = pair.indexOf('='); var name = pair.slice(0, eq).trim(); if (!name) continue; document.cookie = name + '=' + pair.slice(eq + 1).trim() + '; path=/' } catch (error) {}"
 				+ ' } }'
+				+ ' return JSON.stringify({ stored: storage.length });'
 				+ ' return true })()',
 			)
 		}
@@ -1302,39 +1427,143 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
+		 * Inspect saved tokens only for an unambiguous `is_guest` claim. Opaque
+		 * tokens and mixed payloads yield `unknown`; a site is never called
+		 * "signed in" merely because it has a token.
+		 * @param storage - `[key, value]` localStorage pairs.
+		 * @param cookie - cookie string.
+		 * @returns `'account' | 'anonymous' | 'unknown'`.
+		 */
+		function classifyGuestLogin(storage, cookie) {
+			let account = 0
+			let anonymous = 0
+			const inspect = (text) => {
+				if (typeof text !== 'string' || text.indexOf('.') === -1) return
+				const tokens = text.match(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g) ?? []
+				for (const token of tokens) {
+					try {
+						const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+						const padded = part + '='.repeat((4 - (part.length % 4)) % 4)
+						const claims = JSON.parse(globalThis.atob(padded))
+						if (claims === null || typeof claims !== 'object') continue
+						if (claims.is_guest === true || claims.guest === true) anonymous += 1
+						else if (claims.is_guest === false || claims.guest === false) account += 1
+					} catch (error) {
+						// Opaque token, not a readable claim set.
+					}
+				}
+			}
+			inspect(cookie)
+			for (const pair of Array.isArray(storage) ? storage : []) {
+				if (!Array.isArray(pair) || typeof pair[1] !== 'string') continue
+				if (/token|auth|jwt|session|ticket/i.test(String(pair[0]))) inspect(pair[1])
+			}
+			if (account > 0 && anonymous === 0) return 'account'
+			if (anonymous > 0 && account === 0) return 'anonymous'
+			return 'unknown'
+		}
+
+		/** Record the conversation a context arrived on as not-yet-its-own. */
+		function noteOpeningConversation(ctx, ref) {
+			ctx.openingRef = ref
+			ctx.openingPending = true
+		}
+		/**
+		 * Record the login kind a page reported about itself.
+		 * @param record - live guest record.
+		 * @param reported - `'account' | 'anonymous' | 'unknown' | null`.
+		 */
+		function noteLogin(record, reported) {
+			if (reported !== 'account' && reported !== 'anonymous' && reported !== 'unknown') return
+			if (record.login !== reported) {
+				record.login = reported
+				if (record.ctx !== null) notifySoon({ ownership: false })
+			}
+		}
+
+		/**
 		 * Ask the host to refresh one provider's stored login snapshot.
 		 *
 		 * The partition is deliberately not sent: it is a fresh
 		 * `dsh-sidebar-browser-<uuid>` every run, so it identifies nothing across
-		 * restarts and the snapshot is keyed to the provider instead.
+		 * restarts and the snapshot is keyed to the provider instead. Each save
+		 * is fenced by the provider's record generation: a delayed read from a
+		 * guest that has since navigated away, been rebuilt, or been disposed is
+		 * discarded instead of overwriting a newer login with stale state.
 		 * @param withState - whether to include what only the guest can read.
 		 * @param providerId - provider id; defaults to the active one.
+		 * @param options - `{ force: true }` for explicit reload-triggered saves.
 		 */
-		async function saveGuestSession(withState, providerId = activeProvider) {
-			if (guest === null || providerId === null || providerId !== activeProvider) return
+		async function saveGuestSession(withState, providerId = activeProvider, options = {}) {
+			const record = providerId === null ? undefined : guests.get(providerId)
+			if (record === undefined || record.element === null) return
 			const provider = providerById(providerId)
 			if (provider === undefined) return
+			const ctx = record.ctx
+			const element = record.element
 			// Never let an off-origin read blank the snapshot.
-			if (!onProviderOrigin(guest.element, provider)) return
+			if (!onProviderOrigin(element, provider)) return
+			if (record.storageState === 'pending' || record.storageState === 'restoring') return
+			const generation = record.generation
 			let state = null
 			if (withState) {
 				try {
-					state = JSON.parse(await readGuestState(guest.element))
+					const raw = await readGuestState(element, provider)
+					if (record.generation !== generation || record.element !== element || element !== record.element) return
+					// The page may have navigated while the script was in flight. Its
+					// target origin must still be this provider before trusting state.
+					if (!onProviderOrigin(element, provider)) return
+					if (typeof raw !== 'string' || raw === '') return
+					state = JSON.parse(raw)
+					if (state === null || typeof state !== 'object') return
+					if (state.isGuest === true) noteLogin(record, 'anonymous')
+					else if (state.isGuest === false) noteLogin(record, 'account')
+					else {
+						// The page exposes no recognisable login flag. Infer only
+						// conservatively from unambiguous JWT `is_guest` claims; opaque
+						// token storage stays unknown rather than being called login.
+						const inspected = classifyGuestLogin(state.storage, state.cookie)
+						if (inspected !== 'unknown') noteLogin(record, inspected)
+					}
 				} catch (error) {
 					// Not ready: keep whatever the host already has.
 					return
 				}
 			}
+			// Never let an unanswered probe with no state overwrite a snapshot.
+			if (withState && state === null) return
+			const storage = Array.isArray(state?.storage) ? state.storage : []
+			const cookie = typeof state?.cookie === 'string' ? state.cookie : ''
+			if (withState && storage.length === 0 && cookie === '') return
+			let url = ''
 			try {
-				await fetch(ROUTES.sessionSave, {
+				url = element.getURL()
+			} catch (error) {
+				url = ''
+			}
+			try {
+				const response = await fetch(ROUTES.sessionSave, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({
 						provider: providerId,
-						storage: Array.isArray(state?.storage) ? state.storage : [],
-						cookie: typeof state?.cookie === 'string' ? state.cookie : '',
+						storage,
+						cookie,
+						login: state?.isGuest === true ? 'anonymous'
+							: (state?.isGuest === false ? 'account' : classifyGuestLogin(storage, cookie)),
+						siteUrl: url,
+						userAgent: record.userAgent ?? '',
 					}),
 				})
+				const payload = await response.json()
+				if (payload?.kept === true) {
+					record.ignoredGuestSnapshot = payload.login !== 'account'
+					if (record.ctx !== null) notifySoon()
+				} else if (payload?.ok === true && typeof payload.login === 'string') {
+					record.login = payload.login
+					record.ignoredGuestSnapshot = false
+					if (record.ctx !== null) notifySoon()
+				}
 			} catch (error) {
 				// Best effort: a snapshot that fails costs a login, not the page.
 			}
@@ -1344,23 +1573,20 @@ window.__ModuleLoader__.load({
 		 * Record one DSH Session → conversation binding on one provider.
 		 *
 		 * The host is the authority, not this cache: the cache only exists so the
-		 * poll does not re-POST the same triple every couple of seconds (each
-		 * write notifies the panel and re-renders it). So the host's answer is
-		 * what the cache is reconciled against.
-		 *
-		 * Re-binding is allowed and is the point: when the user's conversation in
-		 * the page changes, the Session should follow the new one. The host
-		 * refuses only a conversation another Session already owns on the same
-		 * provider.
-		 * @param dshSessionId - DSH Session id.
+		 * poll does not re-POST the same triple every couple of seconds. A write is
+		 * cached only when the host accepted it, using the host's normalised echo.
+		 * A conflict (409) is never cached as success: the losing Session records
+		 * the owner and must not keep trying to claim it.
+		 * @param rawSessionId - DSH Session id.
 		 * @param providerId - provider id.
 		 * @param conversationRef - the conversation URL.
+		 * @returns `{ ok:'written'|'unchanged'|'conflict'|'error', owner?, conversationRef? }`.
 		 */
 		async function bind(rawSessionId, providerId, conversationRef) {
 			const dshSessionId = canonicalSessionId(rawSessionId)
-			if (dshSessionId === '' || providerId === '' || conversationRef === '') return
+			if (dshSessionId === '' || providerId === '' || conversationRef === '') return { ok: 'error' }
 			const pair = dshSessionId + '\u0000' + providerId + '\u0000' + conversationRef
-			if (boundPairs.has(pair)) return
+			if (boundPairs.has(pair)) return { ok: 'unchanged', conversationRef }
 			try {
 				const response = await fetch(ROUTES.binding, {
 					method: 'POST',
@@ -1368,27 +1594,33 @@ window.__ModuleLoader__.load({
 					body: JSON.stringify({ dshSessionId, provider: providerId, conversationId: conversationRef }),
 				})
 				const payload = await response.json()
-				if (payload?.ok !== true) {
-					// Refused — the conversation belongs to another Session. Leave
-					// the claim off so a later observation can retry.
-					return
+				if (response.status === 409 || payload?.status === 'conflict') {
+					return {
+						ok: 'conflict',
+						owner: typeof payload?.ownerSessionId === 'string' ? payload.ownerSessionId : null,
+						conversationRef: typeof payload?.conversationId === 'string' ? payload.conversationId : conversationRef,
+					}
 				}
-				const stored = typeof payload.conversationId === 'string'
-					? payload.conversationId
-					: conversationRef
-				boundPairs.add(dshSessionId + '\u0000' + providerId + '\u0000' + stored)
+				if (payload?.ok !== true) return { ok: 'error' }
+				const stored = typeof payload.conversationId === 'string' ? payload.conversationId : conversationRef
+				const storedPair = dshSessionId + '\u0000' + providerId + '\u0000' + stored
+				boundPairs.add(storedPair)
+				// A Session's binding on one provider is a single conversation: the
+				// previous ref in this cache must go, or a later return to it would
+				// look already stored and never be re-registered after an unbind.
+				for (const entry of [...boundPairs]) {
+					if (entry !== storedPair && entry.startsWith(dshSessionId + '\u0000' + providerId + '\u0000')) boundPairs.delete(entry)
+				}
 				notifySoon()
+				return { ok: payload.status === 'unchanged' ? 'unchanged' : 'written', conversationRef: stored }
 			} catch (error) {
 				// The next observation retries, so leave the claim off.
+				return { ok: 'error' }
 			}
 		}
 
 		/**
 		 * Forget the write cache for one DSH Session.
-		 *
-		 * The prefix is canonicalised to match how `bind` keys the cache; a raw id
-		 * here would leave the entry behind, and the next visit would be silently
-		 * treated as "already bound" and never re-registered.
 		 * @param dshSessionId - DSH Session id, in either form.
 		 */
 		function forgetBoundPairs(dshSessionId) {
@@ -1401,227 +1633,200 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * @param dshSessionId - DSH Session id.
-		 * @param providerId - provider id.
-		 * @returns the bound conversation URL for that provider, or null.
+		 * Read one Session's binding on one provider, telling "none stored" from
+		 * "the host could not be asked". Treating a network failure as "unbound"
+		 * made a bound Session adopt whatever page was showing.
+		 * @returns `{ ok: true, conversationId: string|null }` or `{ ok: false }`.
 		 */
 		async function readBinding(dshSessionId, providerId) {
-			if (typeof dshSessionId !== 'string' || dshSessionId === '') return null
+			if (typeof dshSessionId !== 'string' || dshSessionId === '') return { ok: false }
 			try {
 				const response = await fetch(
 					ROUTES.binding
 					+ '?sessionId=' + encodeURIComponent(dshSessionId)
 					+ '&provider=' + encodeURIComponent(providerId),
 				)
+				if (!response.ok) return { ok: false }
 				const payload = await response.json()
+				if (payload?.ok !== true) return { ok: false }
 				const value = payload?.conversationId
-				return typeof value === 'string' && value !== '' ? value : null
+				if (value !== null && value !== undefined && typeof value !== 'string') return { ok: false }
+				return { ok: true, conversationId: typeof value === 'string' && value !== '' ? value : null }
+			} catch (error) {
+				return { ok: false }
+			}
+		}
+
+		/**
+		 * @returns `{ok, bindings}` for one Session, or `null` when the host could
+		 * not be asked. The distinction matters: an unreachable host is "unknown",
+		 * not "this Session has no bindings", so it must not cause a provider guess.
+		 */
+		async function readBindingsOf(dshSessionId) {
+			if (typeof dshSessionId !== 'string' || dshSessionId === '') return null
+			try {
+				const response = await fetch(
+					ROUTES.binding + '?sessionId=' + encodeURIComponent(dshSessionId),
+				)
+				if (!response.ok) return null
+				const payload = await response.json()
+				if (payload?.ok !== true || payload.bindings === null || typeof payload.bindings !== 'object') return null
+				return payload.bindings
 			} catch (error) {
 				return null
 			}
 		}
 
-		/**
-		 * @param dshSessionId - DSH Session id.
-		 * @returns every provider → conversation URL this Session owns.
-		 */
-		async function readBindingsOf(dshSessionId) {
-			if (typeof dshSessionId !== 'string' || dshSessionId === '') return {}
-			try {
-				const response = await fetch(
-					ROUTES.binding + '?sessionId=' + encodeURIComponent(dshSessionId),
-				)
-				const payload = await response.json()
-				return payload !== null && typeof payload.bindings === 'object' && payload.bindings !== null
-					? payload.bindings
-					: {}
-			} catch (error) {
-				return {}
-			}
-		}
-
-		/**
-		 * Observe the active guest's URL, requiring it to have settled.
-		 *
-		 * Most sites create a conversation only when the first message is sent,
-		 * so the URL changes by navigation rather than by any API this plugin can
-		 * call. Requiring two identical readings keeps a transient URL during a
-		 * session switch from being bound to the wrong DSH Session.
-		 *
-		 * The settle counter is deliberately *not* reset by the ordinary polling
-		 * path — only by a deliberate navigation — so that a page which is simply
-		 * sitting still does reach its second reading.
-		 */
-		function observeUrl() {
-			if (guest === null || activeSessionId === undefined || activeProvider === null) return
-			const provider = providerById(activeProvider)
-			if (provider === undefined) return
-			let url
-			try {
-				url = guest.element.getURL()
-			} catch (error) {
-				return
-			}
-			if (url === '' || url === 'about:blank') return
-			if (url !== lastSeenUrl) {
-				lastSeenUrl = url
-				return
-			}
-			const ref = conversationRefOf(provider, url)
-			if (ref === undefined) return
-			void adoptIfUnowned(activeSessionId, provider.id, ref)
-		}
-
-		/**
-		 * Bind a conversation to a Session only when nobody owns it yet.
-		 * @param dshSessionId - DSH Session id.
-		 * @param providerId - provider id.
-		 * @param ref - conversation URL.
-		 */
-		async function adoptIfUnowned(dshSessionId, providerId, ref) {
-			if (boundPairs.has(dshSessionId + '\u0000' + providerId + '\u0000' + ref)) return
-			const owner = await ownerOf(providerId, ref)
-			if (owner !== null && owner !== dshSessionId) return
-			await bind(dshSessionId, providerId, ref)
-		}
-
-		/**
-		 * Point the active guest at the conversation this DSH Session should show.
-		 *
-		 * An existing binding wins: a Session that already owns a conversation is
-		 * taken back to it, whatever the guest happens to be showing. Only a
-		 * Session with no binding adopts what the guest is already displaying
-		 * (which is how its first message lands in the conversation already open).
-		 * @param rawSessionId - the DSH Session the guest should follow.
-		 * @param providerId - provider id.
-		 */
-		async function focusSession(rawSessionId, providerId) {
-			const dshSessionId = canonicalSessionId(rawSessionId)
-			if (dshSessionId === '') return
-			activeSessionId = dshSessionId
-			const provider = providerById(providerId)
-			if (guest === null || provider === undefined || activeProvider !== providerId) return
-			let current
-			try {
-				current = guest.element.getURL()
-			} catch (error) {
-				current = ''
-			}
-			const currentRef = conversationRefOf(provider, current)
-			const bound = await readBinding(dshSessionId, providerId)
-			if (bound !== null) {
-				if (currentRef !== bound) navigate(conversationUrl(provider, bound))
-				return
-			}
-			// No binding yet, so this Session has nothing to restore. Adopt what the
-			// guest is already showing, which is how a Session's first message lands
-			// in the conversation already open.
-			if (currentRef === undefined) return
-			const owner = await ownerOf(providerId, currentRef)
-			if (owner === null) {
-				await bind(dshSessionId, providerId, currentRef)
-				return
-			}
-			// Another Session owns it and this one owns nothing: start fresh rather
-			// than typing into someone else's conversation.
-			navigate(provider.url)
-		}
-
-		/**
-		 * @param providerId - provider id.
-		 * @param ref - conversation URL.
-		 * @returns the DSH Session that owns it, or null when unbound.
-		 */
-		async function ownerOf(providerId, ref) {
+		/** @returns `{ owner: string|null }` (empty string = nobody, null = lookup failed). */
+		async function lookupOwner(providerId, ref) {
 			try {
 				const response = await fetch(
 					ROUTES.binding
 					+ '?provider=' + encodeURIComponent(providerId)
 					+ '&conversationId=' + encodeURIComponent(ref),
 				)
+				if (!response.ok) return null
 				const payload = await response.json()
+				if (payload?.ok !== true) return null
 				const value = payload?.dshSessionId
-				return typeof value === 'string' && value !== '' ? value : null
+				return { owner: typeof value === 'string' && value !== '' ? value : null }
 			} catch (error) {
 				return null
 			}
 		}
 
 		/**
-		 * Navigate the active guest, tolerating a navigation already in flight.
+		 * Navigate the foreground guest, tolerating a navigation already in flight.
 		 * @param url - absolute URL.
+		 * @param ctx - the caller, recorded as the destination's intended context.
 		 */
-		function navigate(url) {
+		function navigate(url, ctx = activeContext) {
 			if (guest === null) return
-			lastSeenUrl = ''
-			lastRequestedUrl = url
+			if (ctx !== null && ctx !== undefined) {
+				ctx.expecting = url
+				ctx.expectAt = Date.now()
+				ctx.lastSeenUrl = ''
+				if (ctx.boundRef !== null) ctx.binding = { state: 'restoring', providerId: ctx.providerId, conversationId: ctx.boundRef }
+			}
 			guest.requestedUrl = url
 			try {
 				const pending = guest.element.loadURL(url)
-				if (pending !== undefined && typeof pending.catch === 'function') {
-					pending.catch(() => undefined)
-				}
+				if (pending !== undefined && typeof pending.catch === 'function') pending.catch(() => undefined)
 			} catch (error) {
 				// A navigation superseded by another one is not an error worth showing.
 			}
 		}
 
 		/**
-		 * Make one provider's guest the visible one.
+		 * Make one provider's guest the foreground one, hidden until parked.
 		 * @param providerId - provider id.
+		 * @param ctx - context taking the guest, or null to just hide it.
 		 */
-		function activateGuest(providerId) {
-			if (guest !== null) {
+		function attachGuest(providerId, ctx = null) {
+			for (const record of guests.values()) {
 				try {
-					guest.element.style.display = 'none'
+					record.element.style.display = 'none'
 				} catch (error) {
-					// The element is gone.
+					// Element already gone.
 				}
 			}
-			activeProvider = providerId
-			guest = guests.get(providerId) ?? null
-			if (guest !== null) {
-				guest.element.style.display = ''
-				lastRequestedUrl = guest.requestedUrl
-				failure = ''
+			hideOverlay()
+			activeProvider = providerId ?? null
+			guest = providerId === null || providerId === undefined ? null : (guests.get(providerId) ?? null)
+			if (guest !== null && ctx !== null && ctx !== undefined) {
+				if (guest.ctx !== ctx) {
+					// The guest was last driven by another context; its current page
+					// cannot be assumed to belong to this one.
+					ctx.needsOpeningGuard = true
+				}
+				guest.ctx = ctx
 			}
-			lastSeenUrl = ''
-			notify()
+			if (overlayContainerState !== null) {
+				overlayContainerState.style.display = 'none'
+			}
+		}
+
+		/** Release one record's element, timers and desktop lease. */
+		function releaseRecord(record) {
+			if (record.released === true) return
+			record.released = true
+			clearInterval(record.timer)
+			clearInterval(record.poller)
+			record.generation += 1
+			try {
+				record.element?.remove()
+			} catch (error) {
+				// Already gone.
+			}
+			if (guests.get(record.providerId) === record) guests.delete(record.providerId)
+			const browser = bridge()
+			if (browser !== undefined && typeof browser.release === 'function') {
+				try {
+					const pending = browser.release(record.lease)
+					if (pending !== undefined && typeof pending.catch === 'function') pending.catch(() => undefined)
+				} catch (error) {
+					// The shell owns the lease's real lifetime and reports its own errors.
+				}
+			}
 		}
 
 		/**
-		 * Reserve one provider's guest and attach its webview, once per app run.
+		 * Reserve one provider's guest and attach its webview, once per provider.
 		 *
-		 * Each provider gets its own workspace (and therefore its own partition),
-		 * so signing into GLM does not disturb the DeepSeek login. The guests all
-		 * live in the same document-root container; only the active one is shown.
+		 * The guest starts on its issued blank reservation, then navigates to the
+		 * saved conversation URL. Restored storage/cookies are written only after
+		 * that page is on the provider's origin, and only once; writes are recorded
+		 * in the history so a back-navigation does not replay the old snapshot over
+		 * a newer login.
 		 * @param providerId - provider id.
-		 * @returns a promise resolving once the attempt settled.
+		 * @param ctx - the context asking for it, if any.
+		 * @returns a promise settling when the reservation has been resolved.
 		 */
-		function ensureGuest(providerId) {
+		function ensureGuest(providerId, ctx = activeContext) {
 			const provider = providerById(providerId)
 			if (provider === undefined) return Promise.resolve()
 			const existing = guests.get(providerId)
-			if (existing !== undefined) {
-				if (activeProvider !== providerId) activateGuest(providerId)
+			if (existing !== undefined && existing.released !== true) {
+				if (isOwner(ctx) && ctx.providerId === providerId && (guest !== existing || existing.ctx !== ctx)) {
+					attachGuest(providerId, ctx)
+					ctx.failure = ''
+				}
 				return Promise.resolve()
 			}
 			const browser = bridge()
 			if (browser === undefined) {
-				failure = ''
-				notify()
+				for (const item of contexts) {
+					if (!item.disposed && item.providerId === providerId) item.failure = ''
+				}
+				notifySoon({ ownership: false })
 				return Promise.resolve()
 			}
 			if (acquiring.has(providerId)) return acquiring.get(providerId)
+			const generation = lifecycle
 			const attempt = (async () => {
 				try {
 					const reservation = await browser.acquire('context-webchat-' + providerId)
+					if (generation !== lifecycle) {
+						// Disposed while the reservation was in flight: never attach it.
+						try {
+							const pending = browser.release(reservation?.lease)
+							if (pending !== undefined && typeof pending.catch === 'function') pending.catch(() => undefined)
+						} catch (error) { /* shell owns cleanup */ }
+						return
+					}
 					if (reservation === null || typeof reservation !== 'object'
 						|| typeof reservation.lease !== 'string'
 						|| typeof reservation.partition !== 'string') {
 						throw new Error('the desktop browser bridge returned no reservation')
 					}
-					const restored = await restoreGuestSession(providerId)
+					let restored = await restoreGuestSession(providerId)
+					if (generation !== lifecycle) {
+						try {
+							const pending = browser.release(reservation.lease)
+							if (pending !== undefined && typeof pending.catch === 'function') pending.catch(() => undefined)
+						} catch (error) { /* shell owns cleanup */ }
+						return
+					}
 					const element = document.createElement('webview')
 					element.setAttribute('name', reservation.lease)
 					element.setAttribute('partition', reservation.partition)
@@ -1629,20 +1834,47 @@ window.__ModuleLoader__.load({
 					element.style.display = 'none'
 					const userAgent = cleanUserAgent()
 					if (userAgent !== '') element.setAttribute('useragent', userAgent)
+					const container = overlayContainer()
+					const initialUrl = restored?.siteUrl !== '' && restored?.siteUrl !== undefined && restored?.siteUrl !== null
+						? restored.siteUrl
+						: provider.url
+					if (restored !== null && conversationRefOf(provider, initialUrl) === undefined && initialUrl !== provider.url) {
+						// A saved URL from another origin/path is never opened: only this
+						// provider's own conversation URLs are restorable.
+						restored = { ...restored, siteUrl: '' }
+					}
 					const record = {
 						providerId,
 						lease: reservation.lease,
 						partition: reservation.partition,
 						element,
-						container: overlayContainer(),
-						requestedUrl: provider.url,
+						container,
+						ctx: ctx ?? null,
+						requestedUrl: initialUrl,
+						// 'none' = no snapshot; 'pending' = waiting for first real origin;
+						// 'restoring' = script in flight; 'done' = never write again this run.
 						storageState: restored === null ? 'none' : 'pending',
+						restored,
+						generation: 0,
+						login: restored?.login ?? 'unknown',
+						trusted: restored?.trusted === true,
+						ignoredGuestSnapshot: false,
+						userAgent,
+						navigated: false,
 						timer: 0,
 						poller: 0,
+						released: false,
 					}
-					// The guest exists by `dom-ready` and nothing has been navigated
-					// yet, so this is the user agent the page actually loads with.
+					const readUrl = () => {
+						try {
+							return element.getURL()
+						} catch (error) {
+							return ''
+						}
+					}
+					// The guest exists by `dom-ready` and nothing has been navigated yet.
 					element.addEventListener('dom-ready', () => {
+						if (record.released) return
 						if (userAgent !== '') {
 							try {
 								element.setUserAgent(userAgent)
@@ -1650,49 +1882,84 @@ window.__ModuleLoader__.load({
 								// The attribute above already covers most of it.
 							}
 						}
-						element.loadURL(record.requestedUrl)
+						if (record.navigated) return
+						record.navigated = true
+						const url = record.requestedUrl
+						record.ownerCtx = record.ctx
+						try {
+							const pending = element.loadURL(url)
+							if (pending !== undefined && typeof pending.catch === 'function') pending.catch(() => undefined)
+						} catch (error) { /* superseded navigation */ }
 					}, { once: true })
-					// Storage and cookies can only be written while the page is on
-					// its own origin, so both are restored after the first load of
-					// the real site and the page is then asked to load once more —
-					// this time already signed in. Until this settles, snapshots are
-					// skipped: the freshly loaded page still has empty storage, and
-					// saving that would erase the very snapshot being restored.
-					element.addEventListener('did-finish-load', () => {
-						if (record.storageState !== 'pending') return
-						if (!onProviderOrigin(element, provider)) return
-						record.storageState = 'restoring'
-						Promise.resolve(writeGuestState(element, restored))
-							.then(() => {
-								record.storageState = 'done'
-								element.reload()
-							})
-							.catch(() => {
-								record.storageState = 'done'
-							})
-					})
-					element.addEventListener('did-finish-load', () => {
-						if (record.storageState === 'pending' || record.storageState === 'restoring') return
-						if (activeProvider === providerId) void saveGuestSession(true, providerId)
-					})
+					// Storage and cookies can only be written while the page is on its
+					// own origin. Apply them once, on the first real document of *this*
+					// run; then ask the app to reload so it boots using them.
+					const onLoaded = () => {
+						if (record.released) return
+						record.generation += 1
+						if (record.storageState === 'pending') {
+							if (!onProviderOrigin(element, provider)) return
+							record.storageState = 'restoring'
+							// Guard against a silent no-op script: a rejected promise or a
+							// missing result must not leave state marked restored.
+							Promise.resolve(writeGuestState(element, restored))
+								.then((ok) => {
+									if (record.released) return
+									record.storageState = 'done'
+									let written = false
+									if (ok === true || ok === 'true') written = true
+									else if (typeof ok === 'string' && ok.trim() !== '') {
+										try { written = JSON.parse(ok).stored === restored.storage.length } catch (error) { written = false }
+									}
+									if (written) {
+										try { element.reload() } catch (error) { /* gone */ }
+									}
+								})
+								.catch(() => {
+									record.storageState = 'done'
+								})
+							return
+						}
+						if (record.storageState === 'restoring') return
+						if (isOwner(record.ctx) && record.ctx.providerId === providerId) {
+							observeUrl(record.ctx, record)
+							void saveGuestSession(true, providerId)
+						}
+					}
+					element.addEventListener('did-finish-load', onLoaded)
 					for (const event of ['did-navigate', 'did-navigate-in-page', 'did-finish-load']) {
 						element.addEventListener(event, () => {
-							if (activeProvider === providerId) observeUrl()
+							if (record.released) return
+							record.generation += 1
+							// Any navigation invalidates a pending restore expectation only
+							// through observeUrl's settle check — never here.
+							if (isOwner(record.ctx) && record.ctx.providerId === providerId) {
+								observeUrl(record.ctx, record)
+								if (event !== 'did-finish-load') return
+							}
 						})
 					}
-					record.container.appendChild(element)
-					guests.set(providerId, record)
+					// Timers must not hold a Node/jsdom process alive. They only act
+					// when this record is the foreground guest of the foreground body.
 					record.timer = setInterval(() => {
-						if (activeProvider === providerId) void saveGuestSession(true, providerId)
+						if (isOwner(record.ctx) && record.ctx.providerId === providerId && guest === record) void saveGuestSession(true, providerId)
 					}, SAVE_INTERVAL_MS)
 					record.poller = setInterval(() => {
-						if (activeProvider === providerId) observeUrl()
+						if (isOwner(record.ctx) && record.ctx.providerId === providerId && guest === record) observeUrl(record.ctx, record)
 					}, URL_POLL_MS)
-					failure = ''
-					activateGuest(providerId)
+					record.timer.unref?.()
+					record.poller.unref?.()
+					guests.set(providerId, record)
+					if (isOwner(ctx) && ctx.providerId === providerId) attachGuest(providerId, ctx)
 				} catch (error) {
-					failure = error instanceof Error ? error.message : String(error)
-					notify()
+					const disposed = generation !== lifecycle
+					const message = error instanceof Error ? error.message : String(error)
+					// A failed reservation is reported only to contexts still waiting.
+					for (const item of contexts) {
+						if (disposed || item.disposed) continue
+						if (item.providerId === providerId && item === activeContext) item.failure = message
+					}
+					notify({ ownership: false })
 				} finally {
 					acquiring.delete(providerId)
 				}
@@ -1701,37 +1968,459 @@ window.__ModuleLoader__.load({
 			return attempt
 		}
 
-		/** Release every guest and detach everything they own. */
+		/**
+		 * Release every guest and detach everything it owns. Called when the plugin
+		 * is disposed; per-body cleanup must not call this.
+		 */
 		function disposeGuest() {
+			lifecycle += 1
+			for (const ctx of [...contexts]) detachContext(ctx)
+			contexts.clear()
+			activeContext = null
+			activeOrder.length = 0
 			const records = [...guests.values()]
 			guests.clear()
 			guest = null
 			activeProvider = null
+			for (const record of records) releaseRecord(record)
 			for (const record of records) {
-				clearInterval(record.timer)
-				clearInterval(record.poller)
 				try {
-					record.element.remove()
+					record.container.remove()
 				} catch (error) {
 					// Already gone.
 				}
-				const browser = bridge()
-				if (browser !== undefined && typeof browser.release === 'function') {
-					try {
-						browser.release(record.lease)
-					} catch (error) {
-						// The shell owns the lease's real lifetime.
+			}
+			overlayContainerState = null
+			notify({ ownership: true })
+		}
+
+
+		/** The document-root overlay box this plugin created, or null. */
+		let overlayContainerState = null
+
+		/**
+		 * Make `ctx` the foreground owner of the shared guest.
+		 *
+		 * The previous body stays mounted (the shell keeps hidden Sessions alive),
+		 * but loses every privilege: it cannot navigate, observe, or bind until it
+		 * becomes the active body again. Its own Session/provider/binding state
+		 * survives; only the shared guest's foreground use is transferred.
+		 * @param ctx - context asking for the front.
+		 * @returns `{ changed: boolean }`; callers should re-park when changed.
+		 */
+		function claimForeground(ctx) {
+			if (ctx === null || ctx === undefined || ctx.disposed === true) return { changed: false }
+			ctx.wantedVisible = true
+			if (activeContext === ctx && ctx.active === true) {
+				if (!ctx.detached) return { changed: false }
+			}
+			// If this context already had the front, returning from a hidden phase
+			// only needs re-attaching the same guest, not a new navigation.
+			const previous = activeContext
+			if (previous !== null && previous !== ctx) previous.active = false
+			ctx.active = true
+			ctx.detached = false
+			activeContext = ctx
+			const index = activeOrder.indexOf(ctx)
+			if (index >= 0) activeOrder.splice(index, 1)
+			activeOrder.push(ctx)
+			const wanted = ctx.providerId
+			if (wanted !== null && guests.has(wanted)) {
+				attachGuest(wanted)
+			} else {
+				attachGuest(null)
+				if (wanted !== null && ctx.failure === '' && hasBridge()) void ensureGuest(wanted, ctx)
+			}
+			notifySoon({ ownership: true })
+			return { changed: true }
+		}
+
+		/**
+		 * Give up the foreground. Only the context that owns the front is affected;
+		 * a late teardown from an older body cannot detach someone else's guest.
+		 * @param ctx - context being hidden or unmounted.
+		 */
+		function detachContext(ctx) {
+			ctx.wantedVisible = false
+			ctx.detached = true
+			ctx.epoch += 1
+			ctx.flow += 1
+			if (activeContext === ctx) {
+				ctx.active = false
+				hideOverlay()
+				// Keep the provider's guest alive but hidden; another visible body
+				// will attach it on its own claim. Choosing the next owner is deferred
+				// to the remaining registered contexts, so React's unmount order does
+				// not decide who owns the screen.
+				activeContext = null
+				activeProvider = null
+				guest = null
+				if (overlayContainerState !== null) overlayContainerState.style.display = 'none'
+			}
+			const index = activeOrder.indexOf(ctx)
+			if (index >= 0) activeOrder.splice(index, 1)
+			notifySoon({ ownership: true })
+		}
+
+		/** Unregister a body from the plugin's lifetime management. */
+		function unregisterContext(ctx) {
+			detachContext(ctx)
+			ctx.disposed = true
+			contexts.delete(ctx)
+			const next = activeOrder.length === 0 ? null : activeOrder[activeOrder.length - 1]
+			if (next !== undefined && next !== null && next.active !== true && next.disposed !== true) claimForeground(next)
+		}
+
+		/**
+		 * Record which Session and provider this body is showing, and reload the
+		 * provider's guest into the foreground if it is not already the one attached.
+		 * Called from effects only — never from render.
+		 */
+		function presentContext(ctx, rawSessionId, providerId) {
+			const canonical = canonicalSessionId(rawSessionId)
+			const sessionChanged = canonical !== ctx.sessionId
+			const providerChanged = providerId !== ctx.providerId
+			if (sessionChanged) {
+				ctx.sessionId = canonical
+				ctx.epoch += 1
+				ctx.flow += 1
+				ctx.reconcilePromise = null
+				ctx.failure = ''
+			}
+			if (sessionChanged || providerChanged) {
+				ctx.providerId = providerId
+				ctx.epoch += 1
+				ctx.boundRef = null
+				ctx.observing = null
+				ctx.expecting = null
+				ctx.lastSeenUrl = ''
+				ctx.openingRef = undefined
+				ctx.openingPending = true
+				ctx.needsOpeningGuard = true
+				ctx.blockedRefs = new Map()
+				ctx.binding = { state: 'loading', providerId: null, conversationId: null }
+				ctx.failure = ''
+			}
+			if (ctx.wantedVisible && ctx.active === true) {
+				// The attached guest follows the provider selection immediately; a
+				// hidden body only records the choice until it next becomes visible.
+				if (providerId !== null && guests.has(providerId)) attachGuest(providerId)
+				else if (providerId === null) attachGuest(null)
+			}
+		}
+
+		/**
+		 * Call once on mount and whenever the Session, provider, or visibility
+		 * changes: the single entry point that decides whether this body is on
+		 * screen and reconciles its binding.
+		 * @param ctx - panel context.
+		 * @param rawSessionId - DSH Session id in either spelling.
+		 * @param providerId - selected provider id, or null.
+		 * @param visible - framework visibility flag; treat only explicit false as hidden.
+		 */
+		async function setPresence(ctx, rawSessionId, providerId, visible) {
+			if (ctx.disposed) return
+			presentContext(ctx, rawSessionId, providerId)
+			if (!hasBridge()) return
+			if (visible !== true) {
+				if (ctx.wantedVisible || activeContext === ctx) detachContext(ctx)
+				return
+			}
+			ctx.wantedVisible = true
+			if (activeContext !== ctx || ctx.active !== true || ctx.detached === true) {
+				claimForeground(ctx)
+			}
+			await reconcile(ctx)
+		}
+
+		/**
+		 * Bring the foreground context's guest and binding into agreement.
+		 *
+		 * One reconciliation at a time per context. A newer request bumps the
+		 * context's flow; replies that carry the old flow are ignored. The shared
+		 * guest may still be finishing a navigation requested by the previous
+		 * Session, so this waits on the page's actual URL and never adopts a
+		 * conversation that another Session owns.
+		 * @param ctx - foreground panel context.
+		 */
+		async function reconcile(ctx) {
+			if (!isOwner(ctx) || ctx.providerId === null || ctx.sessionId === '') return
+			const epoch = ctx.epoch
+			const providerId = ctx.providerId
+			const sessionId = ctx.sessionId
+			const flow = ++ctx.flow
+			const alive = () => isOwner(ctx) && ctx.epoch === epoch && ctx.flow === flow
+			ctx.failure = ''
+			try {
+				await ensureGuest(providerId, ctx)
+				if (!alive()) return
+				const record = guests.get(providerId)
+				if (record === undefined || guest === null || guest !== record) {
+					if (ctx.failure === '') notifySoon({ ownership: false })
+					return
+				}
+				const provider = providerById(providerId)
+				if (provider === undefined) return
+				let read = { ok: false }
+				try {
+					read = await readBinding(sessionId, providerId)
+				} catch (error) {
+					read = { ok: false }
+				}
+				if (!alive()) return
+				if (read.ok !== true) {
+					// The host could not say whether this Session owns a conversation.
+					// Do not guess: no navigation and, above all, no adoption.
+					ctx.failure = 'the binding service is unavailable'
+					ctx.binding = { state: 'unknown', providerId, conversationId: null }
+					notifySoon({ ownership: false })
+					return
+				}
+				const bound = read.conversationId
+				ctx.boundRef = bound
+				const initial = bound === null ? 'unbound' : 'bound'
+				ctx.binding = { state: initial, providerId, conversationId: bound }
+				notifySoon({ ownership: false })
+				const current = safeUrl(record.element)
+				if (ctx.needsOpeningGuard || record.ctx !== ctx) {
+					// First time this Session has seen this guest in this claim (or the
+					// guest was being driven by a different body). Any conversation
+					// already on screen came with the guest or was restored by the site,
+					// so it is not this Session's to adopt until the Session itself
+					// starts a new one.
+					ctx.needsOpeningGuard = false
+					ctx.openingPending = true
+					ctx.openingRef = conversationRefOf(provider, current)
+					record.ctx = ctx
+				}
+				if (bound !== null) {
+					ctx.openingRef = undefined
+					if (current !== bound && conversationRefOf(provider, current) !== bound) {
+						navigate(conversationUrl(provider, bound), ctx)
 					}
+					return
 				}
+				// No binding yet. The URL the page already shows is only adoptable if
+				// this context was the one that opened it (or it appeared while this
+				// context was already watching a blank/new page) AND nobody else owns
+				// it. A conversation present at arrival belongs to whoever was there
+				// before; adopting it is how one Session stole another's chat.
+				const ref = conversationRefOf(provider, current)
+				if (ref === undefined) {
+					ctx.expecting = null
+					ctx.openingRef = undefined
+					ctx.openingPending = false
+					return
+				}
+				// An unowned page that was already open before this session took
+				// over is never auto-bound (openingPending). An owned conversation
+				// is refused by adoptIfUnowned below and this session goes home.
+				// The URL was present before this context had any say. Leave for the
+				// provider's home instead of adopting a stranger's conversation; the
+				// user can deliberately return to it later via a new conversation.
+				const carry = ctx.blockedRefs.get(ref)
+				if (carry !== undefined && carry.opening === true) {
+					carry.opening = false
+					ctx.openingRef = undefined
+					ctx.openingPending = false
+					navigate(provider.url, ctx)
+					return
+				}
+				const result = await adoptIfUnowned(ctx, providerId, ref)
+				if (!alive()) return
+				if (result.ok === 'written' || result.ok === 'unchanged') {
+					ctx.boundRef = result.conversationRef ?? ref
+					ctx.binding = { state: 'bound', providerId, conversationId: ctx.boundRef }
+				} else if (result.ok === 'conflict') {
+					ctx.boundRef = null
+					ctx.blockedRefs.set(ref, { owner: result.owner ?? null, conflict: true, opening: false })
+					ctx.binding = { state: 'foreign', providerId, conversationId: null, ownerSessionId: result.owner ?? null }
+					// The conversation belongs to another Session. Start this one on
+					// the provider's home page rather than typing into someone else's.
+					navigate(provider.url, ctx)
+				}
+				notifySoon({ ownership: false })
+			} catch (error) {
+				if (!alive()) return
+				ctx.failure = error instanceof Error ? error.message : String(error)
+				notifySoon({ ownership: false })
 			}
-			if (records.length > 0) {
+		}
+
+		/** Safe `element.getURL()`, '' when unavailable. */
+		function safeUrl(element) {
+			try {
+				return element.getURL() || ''
+			} catch (error) {
+				return ''
+			}
+		}
+
+		/**
+		 * Bind a conversation to this Session only when nobody owns it yet, on
+		 * behalf of the foreground context. Never called with a ref the context was
+		 * told not to adopt.
+		 * @returns the outcome of the host write.
+		 */
+		async function adoptIfUnowned(ctx, providerId, ref) {
+			const dshSessionId = ctx.sessionId
+			const pair = dshSessionId + '\u0000' + providerId + '\u0000' + ref
+			if (boundPairs.has(pair)) return { ok: 'unchanged', conversationRef: ref }
+			const blocked = ctx.blockedRefs.get(ref)
+			if (blocked !== undefined && blocked.conflict === true) return { ok: 'conflict', owner: blocked.owner }
+			const found = await lookupOwner(providerId, ref)
+			if (!isOwner(ctx)) return { ok: 'stale' }
+			if (found === null) {
+				// Could not ask who owns it: do not claim blindly. The next poll retries.
+				ctx.binding = { state: 'unbound', providerId, conversationId: null }
+				return { ok: 'error' }
+			}
+			const owner = found.owner === null ? null : canonicalSessionId(found.owner)
+			if (owner !== null && owner !== dshSessionId) {
+				ctx.blockedRefs.set(ref, { owner, conflict: true, opening: false })
+				return { ok: 'conflict', owner }
+			}
+			return bind(dshSessionId, providerId, ref)
+		}
+
+		/**
+		 * Observe the foreground guest's URL for one provider record, requiring it
+		 * to have settled (two identical readings) and the context to still be the
+		 * foreground owner with the same Session/provider.
+		 *
+		 * This is the only path that writes a binding from URL observation. It
+		 * adopts only an unowned conversation that this context itself opened or
+		 * saw appear on a new/blank page. Navigating to a bound conversation is
+		 * not adoption, and a URL that was present when the Session arrived is
+		 * never adopted.
+		 * @param ctx - foreground panel context.
+		 * @param record - live guest record of `ctx.providerId`.
+		 */
+		function observeUrl(ctx, record = guests.get(ctx?.providerId)) {
+			if (!isOwner(ctx) || record === undefined || record === null || record !== guest) return
+			if (record.providerId !== ctx.providerId || record.released) return
+			const provider = providerById(ctx.providerId)
+			if (provider === undefined) return
+			const url = safeUrl(record.element)
+			if (url === '' || url === 'about:blank' || url.startsWith('about:blank#')) return
+			if (ctx.expecting !== null) {
+				if (url === ctx.expecting || (ctx.expecting === provider.url && url === provider.url + '/')) {
+					ctx.expecting = null
+					ctx.lastSeenUrl = ''
+					return
+				}
+				// While our own navigation is in flight, intermediate URLs belong to
+				// redirects, not to a new user conversation. Give it time to land.
+				if (Date.now() - ctx.expectAt < 15000) {
+					ctx.lastSeenUrl = ''
+					return
+				}
+				ctx.expecting = null
+			}
+			if (url !== ctx.lastSeenUrl) {
+				// First reading of a new URL: not settled yet.
+				ctx.lastSeenUrl = url
+				return
+			}
+			const ref = conversationRefOf(provider, url)
+			if (ref === undefined) {
+				ctx.openingRef = undefined
+				ctx.lastSeenUrl = url
+				return
+			}
+			if (ctx.boundRef !== null) {
+				if (ref === ctx.boundRef) {
+					if (ctx.binding.state !== 'bound') {
+						ctx.binding = { state: 'bound', providerId: provider.id, conversationId: ctx.boundRef }
+						notifySoon({ ownership: false })
+					}
+					return
+				}
+				// This Session is bound elsewhere and the page moved to a different
+				// conversation. Only a conversation this Session owns on this provider
+				// can be followed; an unowned one requires the explicit new-chat path.
+				if (ctx.observing === ref) return
+				ctx.observing = ref
+				void (async () => {
+					const found = await lookupOwner(provider.id, ref)
+					if (!isOwner(ctx) || ctx.lastSeenUrl !== url || ctx.binding.conversationId !== ctx.boundRef) return
+					if (found !== null && found.owner !== null && canonicalSessionId(found.owner) === ctx.sessionId) {
+						ctx.boundRef = ref
+						ctx.binding = { state: 'bound', providerId: provider.id, conversationId: ref }
+						notifySoon({ ownership: false })
+					}
+				})()
+				return
+			}
+			if (ctx.binding.state !== 'unbound' && ctx.binding.state !== 'foreign') return
+			if (ctx.observing === ref) return
+			if (ctx.openingPending === true || ctx.openingRef === ref) {
+				// The first conversation read after taking the guest over came with
+				// it, not from this Session's own send. Remember it as off-limits
+				// and wait for the Session's real first message to create a new one.
+				ctx.blockedRefs.set(ref, { owner: null, conflict: false, opening: false })
+				ctx.openingRef = undefined
+				if (safeUrl(record.element) === url) ctx.openingPending = false
+				return
+			}
+			ctx.openingPending = false
+			const blocked = ctx.blockedRefs.get(ref)
+			if (blocked !== undefined) return
+			ctx.observing = ref
+			void (async () => {
 				try {
-					records[0].container.remove()
-				} catch (error) {
-					// Already gone.
+					const result = await adoptIfUnowned(ctx, provider.id, ref)
+					if (!isOwner(ctx) || ctx.observing !== ref) return
+					if (result.ok === 'written' || result.ok === 'unchanged') {
+						if (ctx.lastSeenUrl === url) {
+							ctx.boundRef = result.conversationRef ?? ref
+							ctx.binding = { state: 'bound', providerId: provider.id, conversationId: ctx.boundRef }
+							ctx.openingRef = undefined
+						}
+					} else if (result.ok === 'conflict') {
+						ctx.blockedRefs.set(ref, { owner: result.owner ?? null, conflict: true, opening: false })
+						ctx.binding = { state: 'foreign', providerId: provider.id, conversationId: null, ownerSessionId: result.owner ?? null }
+					}
+					notifySoon({ ownership: false })
+				} finally {
+					ctx.observing = null
 				}
+			})()
+		}
+
+		/**
+		 * Explicitly start over for the foreground Session: forget its binding on
+		 * one provider, then navigate to the provider's home and let the next
+		 * conversation this Session creates be adopted as its new binding.
+		 * @param ctx - foreground panel context.
+		 */
+		async function startNewConversation(ctx) {
+			if (!isOwner(ctx) || ctx.providerId === null || ctx.sessionId === '') return { ok: false }
+			const providerId = ctx.providerId
+			const provider = providerById(providerId)
+			if (provider === undefined) return { ok: false }
+			const epoch = ctx.epoch
+			try {
+				const response = await fetch(ROUTES.binding, {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ dshSessionId: ctx.sessionId, provider: providerId, forget: true }),
+				})
+				const payload = await response.json()
+				if (!isOwner(ctx) || ctx.epoch !== epoch) return { ok: false }
+				if (payload?.ok !== true) return { ok: false }
+				forgetBoundPairs(ctx.sessionId)
+				ctx.boundRef = null
+				ctx.observing = null
+				ctx.openingRef = undefined
+				ctx.blockedRefs = new Map()
+				ctx.binding = { state: 'unbound', providerId, conversationId: null }
+				if (guest !== null && guest.providerId === providerId) navigate(provider.url, ctx)
+				notifySoon({ ownership: false })
+				return { ok: true }
+			} catch (error) {
+				return { ok: false }
 			}
-			notify()
 		}
 
 		//#endregion
@@ -2008,10 +2697,10 @@ window.__ModuleLoader__.load({
 		 * @param script - a self-contained script expression.
 		 * @returns the script's own result object.
 		 */
-		async function runInGuest(script) {
-			if (guest === null) return { ok: false, error: 'no-guest' }
+		async function runInGuest(script, record = guest) {
+			if (record === null || record === undefined) return { ok: false, error: 'no-guest' }
 			try {
-				const result = await guest.element.executeJavaScript(script)
+				const result = await record.element.executeJavaScript(script)
 				if (result === null || typeof result !== 'object') return { ok: false, error: 'no-result' }
 				return result
 			} catch (error) {
@@ -2023,9 +2712,9 @@ window.__ModuleLoader__.load({
 		 * Whether this shell's webview carries Electron's native input channel.
 		 * @returns true when both `insertText` and `sendInputEvent` exist.
 		 */
-		function hasNativeInput() {
-			if (guest === null) return false
-			const element = guest.element
+		function hasNativeInput(record = guest) {
+			if (record === null || record === undefined) return false
+			const element = record.element
 			return typeof element.insertText === 'function'
 				&& typeof element.sendInputEvent === 'function'
 		}
@@ -2038,14 +2727,14 @@ window.__ModuleLoader__.load({
 		 * a value overwritten from outside.
 		 * @returns `{ ok }`, or `{ ok: false, error }`.
 		 */
-		async function clearComposer() {
-			if (guest === null) return { ok: false, error: 'no-guest' }
+		async function clearComposer(record = guest) {
+			if (record === null || record === undefined) return { ok: false, error: 'no-guest' }
 			try {
-				guest.element.selectAll()
+				record.element.selectAll()
 				// A microtask hop between the two commands, so the selection has
 				// been applied before the delete reads it.
 				await new Promise((resolve) => setTimeout(resolve, 16))
-				guest.element.delete()
+				record.element.delete()
 				await new Promise((resolve) => setTimeout(resolve, 16))
 				return { ok: true }
 			} catch (error) {
@@ -2059,21 +2748,21 @@ window.__ModuleLoader__.load({
 		 * @param provider - registry entry.
 		 * @returns a result describing what happened.
 		 */
-		async function fillComposer(text, provider) {
-			if (!hasNativeInput()) return { ok: false, error: 'no-native-input' }
-			const focused = await runInGuest(focusScript(provider))
+		async function fillComposer(text, provider, record = guest) {
+			if (!hasNativeInput(record)) return { ok: false, error: 'no-native-input' }
+			const focused = await runInGuest(focusScript(provider), record)
 			if (focused.ok !== true) return focused
 			if (Number(focused.length) > 0) {
-				const cleared = await clearComposer()
+				const cleared = await clearComposer(record)
 				if (cleared.ok !== true) return cleared
 			}
 			try {
-				await guest.element.insertText(text)
+				await record.element.insertText(text)
 			} catch (error) {
 				return { ok: false, error: error instanceof Error ? error.message : String(error) }
 			}
 			await new Promise((resolve) => setTimeout(resolve, 60))
-			const probe = await runInGuest(probeScript(provider))
+			const probe = await runInGuest(probeScript(provider), record)
 			if (probe.ok !== true) return probe
 			return { ok: true, length: Number(probe.length) }
 		}
@@ -2086,11 +2775,11 @@ window.__ModuleLoader__.load({
 		 * and the site's own handler calls its own send function.
 		 * @returns `{ ok, sent }`.
 		 */
-		async function pressEnter() {
-			if (!hasNativeInput()) return { ok: false, error: 'no-native-input' }
+		async function pressEnter(record = guest) {
+			if (!hasNativeInput(record)) return { ok: false, error: 'no-native-input' }
 			try {
-				guest.element.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
-				guest.element.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+				record.element.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+				record.element.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
 			} catch (error) {
 				return { ok: false, error: error instanceof Error ? error.message : String(error) }
 			}
@@ -2103,9 +2792,9 @@ window.__ModuleLoader__.load({
 		 * @param provider - registry entry.
 		 * @returns true once the composer has been cleared.
 		 */
-		async function composerCleared(delayMs, provider) {
+		async function composerCleared(delayMs, provider, record = guest) {
 			await new Promise((resolve) => setTimeout(resolve, delayMs))
-			const probe = await runInGuest(probeScript(provider))
+			const probe = await runInGuest(probeScript(provider), record)
 			return probe.ok === true && probe.empty === true
 		}
 
@@ -2167,23 +2856,27 @@ window.__ModuleLoader__.load({
 		 * @returns `{ ok, length, sent, via?, error?, waitMs? }`.
 		 */
 		async function pushToProvider(text, options = {}) {
-			const provider = providerById(activeProvider)
-			if (provider === undefined || guest === null) return { ok: false, error: 'no-provider' }
+			const ctx = options.ctx ?? activeContext
+			const record = ctx === null || ctx === undefined ? guest : guests.get(ctx.providerId)
+			const provider = providerById(ctx?.providerId ?? activeProvider)
+			if (provider === undefined || record === undefined || record === null) return { ok: false, error: 'no-provider' }
+			if (ctx !== null && ctx !== undefined && (!isOwner(ctx) || record !== guest)) return { ok: false, error: 'stale' }
 			const wantSend = options.send === true
 			if (wantSend) {
 				const gate = sendGate()
 				if (gate.ok !== true) return { ok: false, error: gate.error, waitMs: gate.waitMs }
 			}
-			const filled = await fillComposer(text, provider)
+			const filled = await fillComposer(text, provider, record)
 			if (filled.ok !== true) return filled
 			if (!wantSend) return { ...filled, sent: false }
+			if (ctx !== null && ctx !== undefined && !isOwner(ctx)) return { ok: false, error: 'stale' }
 			noteSend()
 			// Reading time, not a race: the composer has to have committed the new
 			// value before Enter means "send this".
 			await dwellDelay()
-			const pressed = await pressEnter()
+			const pressed = await pressEnter(record)
 			if (pressed.ok !== true) return { ...filled, sent: false, error: pressed.error }
-			if (await composerCleared(1200, provider)) return { ...filled, sent: true, via: 'enter' }
+			if (await composerCleared(1200, provider, record)) return { ...filled, sent: true, via: 'enter' }
 			// The site refused it (its handler is a no-op while the composer reads
 			// as unsubmittable). Leave the text there rather than trying a
 			// different programmatic way in.
@@ -2655,6 +3348,14 @@ window.__ModuleLoader__.load({
 
 			const hostRef = React.useRef(null)
 			const [version, setVersion] = React.useState(0)
+			// Bumped only when the foreground guest attached to this body changes,
+			// which is the one thing the parking effect must react to.
+			const [ownership, setOwnership] = React.useState(0)
+			// This body's private context: its Session, provider, binding state and
+			// async generations. It survives renders and dies with the component.
+			const ctxRef = React.useRef(null)
+			if (ctxRef.current === null) ctxRef.current = createContext()
+			const ctx = ctxRef.current
 			// The tab opens on the quote picker, not on the web page: the picker is
 			// what this plugin exists for, and the page is one click away. A first
 			// run has no provider yet, so it opens the site chooser instead.
@@ -2663,7 +3364,6 @@ window.__ModuleLoader__.load({
 			const [providerOpen, setProviderOpen] = React.useState(() => loadLastProvider() === null)
 			const [providerPrefs, setProviderPrefs] = React.useState(loadProviderPrefs)
 			const provider = providerById(providerId)
-			const [bound, setBound] = React.useState(null)
 			const [messages, setMessages] = React.useState(null)
 			// How many of the oldest rows the host left out of the response because
 			// it would have been too large to send. Zero for every ordinary session.
@@ -2722,9 +3422,26 @@ window.__ModuleLoader__.load({
 			const rootRef = React.useRef(null)
 			const pickerRef = React.useRef(null)
 
-			// React to the guest coming up, failing, or binding.
+			// Register this body for the plugin's lifetime, and let go of the shared
+			// guest when it unmounts. Hiding does not unregister: the shell keeps
+			// hidden Session bodies mounted so their page can be reused later.
 			React.useEffect(() => {
-				const watcher = () => setVersion((value) => value + 1)
+				contexts.add(ctx)
+				return () => {
+					unregisterContext(ctx)
+				}
+			}, [])
+
+			// React to the guest coming up, failing, or binding. Normal
+			// notifications only refresh status; an ownership change re-parks the
+			// guest because the attached provider may have changed.
+			React.useEffect(() => {
+				const watcher = (event) => {
+					setVersion((value) => value + 1)
+					if (event !== null && event !== undefined && event.ownership === true) {
+						setOwnership((value) => value + 1)
+					}
+				}
 				watchers.add(watcher)
 				return () => {
 					watchers.delete(watcher)
@@ -2783,51 +3500,41 @@ window.__ModuleLoader__.load({
 				}
 			}, [])
 
-			// Bring the chosen provider's guest up once the shell has a bridge for it.
+			// A first run has no provider. Read the Session's bindings and restore
+			// the provider it was last bound on instead of asking again. A failed
+			// read is "unknown", not "no bindings": leave the chooser open rather
+			// than guessing a site for a Session that may already have one.
 			React.useEffect(() => {
-				if (!hasBridge() || providerId === null) return
-				void ensureGuest(providerId)
-			}, [providerId])
-
-			// Follow the DSH Session this pane belongs to.
-			//
-			// This depends on `sessionId` and `providerId`, never on `version`: the
-			// latter is bumped by every notify(), and notify() fires from the
-			// guest's own navigation events. That made the effect re-run on every
-			// navigation, navigate again, and so notify itself: an endless
-			// navigate/notify ping-pong that showed up as the panel flickering.
-			//
-			// A first run has no provider. It still reads the Session's bindings:
-			// if this Session has been used before, the provider it was last bound
-			// on is restored instead of asking again.
-			React.useEffect(() => {
-				if (sessionId === undefined) return undefined
+				if (sessionId === undefined || providerId !== null) return undefined
 				let cancelled = false
 				void (async () => {
 					const bindings = await readBindingsOf(sessionId)
-					if (cancelled) return
-					let next = providerId
-					if (next === null) {
-						const remembered = providerPrefs.order.find((id) => bindings[id] !== undefined)
-							?? Object.keys(bindings)[0]
-						if (remembered !== undefined && providerById(remembered) !== undefined) {
-							saveLastProvider(remembered)
-							setProviderId(remembered)
-							return
-						}
+					if (cancelled || bindings === null) return
+					const remembered = providerPrefs.order.find((id) => bindings[id] !== undefined)
+						?? Object.keys(bindings)[0]
+					if (remembered !== undefined && providerById(remembered) !== undefined) {
+						saveLastProvider(remembered)
+						setProviderId(remembered)
 					}
-					if (next === null) return
-					setBound(null)
-					await ensureGuest(next)
-					if (cancelled) return
-					await focusSession(sessionId, next)
-					if (cancelled) return
-					setBound(await readBinding(sessionId, next))
 				})()
 				return () => {
 					cancelled = true
 				}
 			}, [sessionId, providerId, providerPrefs])
+
+			// One presence effect: tell the state machine whether this body is on
+			// screen and which Session/provider it follows. This depends on
+			// `sessionId`, `providerId` and `tabVisible`, never on `version`: a guest
+			// notification must not re-run it (that was the navigate/notify loop).
+			// A hidden retained body is detached and loses every privilege; it keeps
+			// its own state but cannot navigate, observe or bind the shared guest.
+			React.useEffect(() => {
+				if (sessionId === undefined) return
+				void setPresence(ctx, sessionId, providerId, tabVisible === true)
+			}, [sessionId, providerId, tabVisible])
+
+			// This body's own cleanup (visibility going false is handled above).
+			// Unmounting is covered by the lifetime registration.
 
 			// Park the guest on the measured area, and keep it parked.
 			//
@@ -2855,8 +3562,8 @@ window.__ModuleLoader__.load({
 				if (host === null) return undefined
 				const update = () => {
 					diag.update += 1
-					if (overlaySuppressed || providerOpen || guest === null) {
-						diagEvent('update', { why: overlaySuppressed ? 'suppressed' : (providerOpen ? 'chooser' : 'no-guest') })
+					if (!isOwner(ctx) || ctx.suppressed || providerOpen || guest === null || guest.providerId !== providerId) {
+						diagEvent('update', { why: ctx.suppressed ? 'suppressed' : (providerOpen ? 'chooser' : 'not-owner') })
 						hideOverlay()
 						return
 					}
@@ -2874,7 +3581,7 @@ window.__ModuleLoader__.load({
 						return
 					}
 					diag.hits += 1
-					showOverlay(rect)
+					showOverlay(rect, guest)
 				}
 				update()
 				const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null
@@ -2903,8 +3610,8 @@ window.__ModuleLoader__.load({
 						const rect = host.getBoundingClientRect()
 						return {
 							url,
-							suppressed: overlaySuppressed,
-							display: guest === null ? '' : guest.container.style.display,
+						suppressed: ctx.suppressed,
+						display: guest === null ? '' : guest.container.style.display,
 							host: {
 								l: Math.round(rect.left), t: Math.round(rect.top),
 								w: Math.round(rect.width), h: Math.round(rect.height),
@@ -2923,7 +3630,7 @@ window.__ModuleLoader__.load({
 					if (reporter !== 0) clearInterval(reporter)
 					hideOverlay()
 				}
-			}, [pickerOpen, providerOpen, tabVisible])
+			}, [pickerOpen, providerOpen, tabVisible, ownership])
 
 			// Which kinds the panel has to ask for.
 			//
@@ -2946,7 +3653,7 @@ window.__ModuleLoader__.load({
 
 			// Hide the guest behind the picker or the site chooser.
 			React.useEffect(() => {
-				setOverlaySuppressed(pickerOpen || providerOpen)
+				setOverlaySuppressed(ctx, pickerOpen || providerOpen)
 			}, [pickerOpen, providerOpen])
 
 			// Read the session's messages when the picker opens, when the row set
@@ -3404,20 +4111,33 @@ window.__ModuleLoader__.load({
 			}, [replaceSelection])
 
 			const push = React.useCallback(async (send) => {
-				if (preview.trim() === '') return
+				const text = preview
+				if (text.trim() === '') return
 				if (provider === undefined) {
 					setToast(t('provider.noneHint'))
 					return
 				}
+				// Capture this body's identity before leaving the picker: if the
+				// Session changes while the guest is being filled, the continuation
+				// must not report into another Session or press Enter there.
+				const pushingCtx = ctx
+				const pushingEpoch = ctx.epoch
 				setBusy(true)
 				setToast('')
 				try {
 					setPickerOpen(false)
 					// Let the guest become visible again before scripting it.
 					await new Promise((resolve) => setTimeout(resolve, 120))
-					const result = await pushToProvider(preview, { send })
+					if (!isOwner(pushingCtx) || pushingCtx.epoch !== pushingEpoch || pushingCtx.sessionId === '') {
+						if (!pushingCtx.disposed) setToast(t('status.stale'))
+						return
+					}
+					const result = await pushToProvider(text, { send, ctx: pushingCtx })
 					if (result.ok !== true) {
-						if (result.error === 'too-fast') {
+						if (pushingCtx.disposed || pushingCtx.epoch !== pushingEpoch) return
+						if (result.error === 'stale') {
+							setToast(t('status.stale'))
+						} else if (result.error === 'too-fast') {
 							setToast(format(t('toast.tooFast'), {
 								seconds: Math.max(1, Math.ceil(Number(result.waitMs ?? 0) / 1000)),
 							}))
@@ -3439,23 +4159,24 @@ window.__ModuleLoader__.load({
 					// composer now — so leaving it ticked would only make the next
 					// push repeat this one. Any open range is consumed with it: it
 					// was measured against a selection that no longer exists.
+					if (pushingCtx.disposed || pushingCtx.epoch !== pushingEpoch) return
 					replaceSelection(new Set())
 					setQuestion('')
 					if (send && result.sent === true) {
 						setToast(format(t('toast.sent'), {
-							count: result.length ?? preview.length,
+							count: result.length ?? text.length,
 							provider: provider.name,
 						}))
 					} else if (send) {
 						setToast(format(t('toast.sendPending'), { provider: provider.name }))
 					} else {
 						setToast(format(t('toast.filled'), {
-							count: result.length ?? preview.length,
+							count: result.length ?? text.length,
 							provider: provider.name,
 						}))
 					}
 				} finally {
-					setBusy(false)
+					if (!pushingCtx.disposed) setBusy(false)
 				}
 			}, [preview, t, replaceSelection, provider])
 
@@ -3601,30 +4322,41 @@ window.__ModuleLoader__.load({
 
 			const unbind = React.useCallback(async () => {
 				if (sessionId === undefined || provider === undefined) return
-				await fetch(ROUTES.binding, {
-					method: 'POST',
-					headers: { 'content-type': 'application/json' },
-					body: JSON.stringify({ dshSessionId: sessionId, provider: provider.id, forget: true }),
-				})
-				// Drop the write cache too, or a later visit to the same
-				// conversation would be silently skipped as "already bound".
-				forgetBoundPairs(sessionId)
-				setBound(null)
-				setToast(t('toast.rebound'))
-				navigate(provider.url)
+				const result = await startNewConversation(ctx)
+				if (result.ok === true) setToast(t('toast.rebound'))
 			}, [sessionId, provider, t])
 
-			const state = guestState()
+			const state = guestState(ctx)
 			const providerName = provider?.name ?? t('provider.choose')
-			const statusText = state.failure !== ''
+			const bound = ctx.binding.state === 'bound' ? ctx.binding.conversationId : null
+			let statusText = state.failure !== ''
 				? format(t('status.failed'), { error: state.failure })
-				: (bound !== null
-					? format(t('status.bound'), { provider: providerName })
-					: format(t('status.unbound'), { provider: providerName }))
+				: ''
+			if (statusText === '') {
+				if (ctx.binding.state === 'foreign') {
+					statusText = format(t('status.foreign'), { provider: providerName })
+				} else if (ctx.binding.state === 'restoring') {
+					statusText = format(t('status.restoring'), { provider: providerName })
+				} else if (bound !== null) {
+					statusText = format(t('status.bound'), { provider: providerName })
+				} else {
+					statusText = format(t('status.unbound'), { provider: providerName })
+				}
+			}
+			const loginNotice = ctx.providerId === null
+				? ''
+				: (state.login === 'anonymous'
+					? t('login.guest')
+					: (state.ignoredGuestSnapshot
+						? t('login.protected')
+						: (state.login === 'account'
+							? t('login.account')
+							: (guest !== null && guest.providerId === ctx.providerId && guest.storageState === 'done' && t('login.unknown')))))
 
 			// A glyph, not a sentence: the full status is the tooltip, because a
 			// failure message is far too long for a toolbar.
 			const statusGlyph = state.failure !== '' ? '⚠' : (bound !== null ? '●' : '○')
+			const statusState = state.failure !== '' ? 'error' : (ctx.binding.state === 'foreign' ? 'foreign' : (bound !== null ? 'bound' : 'unbound'))
 
 			// Two strips, and the split is what they are for rather than where they
 			// fit. The 38px strip is the shell's own tab-header line and carries
@@ -3641,7 +4373,7 @@ window.__ModuleLoader__.load({
 					title: statusText,
 					role: 'img',
 					'aria-label': statusText,
-					'data-state': state.failure !== '' ? 'error' : (bound !== null ? 'bound' : 'unbound'),
+					'data-state': statusState,
 				}, statusGlyph),
 				h('button', {
 					key: 'provider',
@@ -3710,7 +4442,7 @@ window.__ModuleLoader__.load({
 					className: 'dswc-button',
 					disabled: provider === undefined,
 					onClick: () => {
-						if (guest !== null) {
+						if (guest !== null && isOwner(ctx) && guest.providerId === ctx.providerId) {
 							try {
 								guest.element.reload()
 							} catch (error) {
@@ -3723,7 +4455,7 @@ window.__ModuleLoader__.load({
 					key: 'unbind',
 					type: 'button',
 					className: 'dswc-button',
-					disabled: bound === null || provider === undefined,
+					disabled: provider === undefined || ctx.binding.state === 'loading' || ctx.binding.state === 'restoring',
 					onClick: () => void unbind(),
 				}, t('action.rebind')),
 			])
@@ -3904,6 +4636,17 @@ window.__ModuleLoader__.load({
 			const toastRow = toast === ''
 				? null
 				: h('div', { key: 'toast', className: 'dswc-toast' }, toast)
+			// Honest login state: a guest cookie/token is not a login, a protected
+			// account snapshot is not overwritten, and an opaque site is described
+			// as unknown rather than claimed to be signed in.
+			const loginRow = loginNotice === ''
+				? null
+				: h('div', {
+					key: 'loginNotice',
+					className: 'dswc-loginNotice',
+					'data-login': state.login,
+					title: loginNotice,
+				}, loginNotice)
 
 			// Everything the panel shows lives under one root with the measured
 			// height: the page view, the notice and the picker all need the same
@@ -3929,6 +4672,7 @@ window.__ModuleLoader__.load({
 			if (providerOpen) {
 				return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
 					toolbar,
+					loginRow,
 					providerPanel,
 					toastRow,
 				])
@@ -3945,6 +4689,7 @@ window.__ModuleLoader__.load({
 			if (!pickerOpen) {
 				return h('div', { className: 'dswc-root', ref: rootRef, style: panelStyle }, [
 					toolbar,
+					loginRow,
 					h('div', { key: 'host', className: 'dswc-host', ref: hostRef }),
 					toastRow,
 				])
@@ -4325,6 +5070,13 @@ window.__ModuleLoader__.load({
 							? h('pre', { key: 'preview', className: 'dswc-preview' }, preview)
 							: null,
 						h('p', { key: 'policy', className: 'dswc-muted' }, t('picker.policy')),
+						loginNotice === ''
+							? null
+							: h('p', {
+								key: 'login',
+								className: 'dswc-pickerLogin',
+								'data-login': state.login,
+							}, loginNotice),
 						gateNote === ''
 							? null
 							: h('p', { key: 'gate', className: 'dswc-muted' }, gateNote),

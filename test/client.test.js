@@ -93,7 +93,13 @@ function loadBundle(overrides = {}) {
         registrations.push({ kind: 'locale.register', ns, dictionaries })
       },
       bind: () => (key, values) => {
-        const template = key
+        // The shell's bound translate resolves keys to copy; a stub returning
+        // the raw key made status lines and notices empty.
+        const dictionaries = registrations
+          .filter((entry) => entry.kind === 'locale.register' && entry.ns === 'dsh-context-webchat')
+          .map((entry) => entry.dictionaries.zh)
+          .filter((dictionary) => dictionary !== undefined)
+        const template = dictionaries[0]?.[key] ?? key
         if (values === undefined) return template
         return String(template).replace(/\{(\w+)\}/g, (whole, name) => (
           name in values ? String(values[name]) : whole
@@ -307,7 +313,7 @@ describe('composer filling and sending', () => {
     // A person reads what they are about to send; a script submits instantly.
     assert.ok(bundle.includes('const SEND_DWELL_MS = 1800'))
     assert.ok(bundle.includes('function dwellDelay()'))
-    assert.ok(/const pressed = await pressEnter\(\)/.test(bundle))
+    assert.ok(/const pressed = await pressEnter\(record\)/.test(bundle))
   })
 
   it('offers sending as a second button, not a mode left switched on', () => {
@@ -515,17 +521,25 @@ describe('following the DSH Session', () => {
     // depend on the session alone.
     // Anchor on the call site, not on the function name: the definition is a
     // separate occurrence and would otherwise be counted as a second effect.
-    const at = bundle.indexOf('await focusSession(sessionId')
-    assert.ok(at > -1)
-    // Walk back to the effect that owns this call, then forward to its deps.
+    const at = bundle.indexOf('void setPresence(ctx, sessionId, providerId, tabVisible === true)')
+    assert.ok(at > -1, 'the presence effect is not wired')
     const start = bundle.lastIndexOf('React.useEffect(', at)
-    assert.ok(start > -1)
-    assert.ok(start < at)
-    const tail = bundle.slice(at, at + 400)
-    const deps = tail.match(/\}, \[([^\]]*)\]\)/)
+    assert.ok(start > -1 && start < at)
+    // Balance brackets to the end of the effect body, then read its deps.
+    let depth = 0
+    let end = at
+    for (; end < bundle.length; end += 1) {
+      if (bundle[end] === '(') depth += 1
+      else if (bundle[end] === ')') {
+        depth -= 1
+        if (depth === 0) break
+      }
+    }
+    const deps = bundle.slice(end, end + 100).match(/\}, \[([^\]]*)\]\)/)
     assert.ok(deps !== null, 'could not find the dependency list')
     assert.equal(deps[1].includes('version'), false, 'the follow effect must not depend on version')
     assert.ok(deps[1].includes('sessionId'))
+    assert.ok(deps[1].includes('tabVisible'))
   })
 
   it('never lets a navigation event clear the settle marker', () => {
@@ -540,7 +554,7 @@ describe('following the DSH Session', () => {
 
   it('reaches a bound conversation from anywhere else', () => {
     // Including a site's root, which does not always redirect into a conversation.
-    assert.ok(bundle.includes('navigate(conversationUrl(provider, bound))'))
+    assert.ok(bundle.includes('navigate(conversationUrl(provider, bound), ctx)'))
   })
 })
 
@@ -566,7 +580,7 @@ describe('desktop guest channel', () => {
     assert.ok(bundle.includes('if (boundPairs.has(pair)) return'))
     // The claim is taken from the host's echo, not from the request, so a write
     // the host refuses is not cached as though it had succeeded.
-    assert.ok(bundle.includes('boundPairs.add(dshSessionId'))
+    assert.ok(bundle.includes('boundPairs.add(storedPair)'))
   })
 
   it('clears that cache when a binding is forgotten', () => {
@@ -582,17 +596,13 @@ describe('desktop guest channel', () => {
     // arrives somewhere unowned, and that branch would re-point the Session
     // instead of returning it to its own conversation. That is the "binding
     // failed" symptom.
-    const at = bundle.indexOf('async function focusSession(')
-    assert.ok(at > -1)
-    const body = bundle.slice(at, bundle.indexOf('async function ownerOf('))
-    const boundCheck = body.indexOf('if (bound !== null)')
-    const adoptCheck = body.indexOf('if (owner === null)')
-    assert.ok(boundCheck > -1 && adoptCheck > -1, 'both branches must exist')
-    assert.ok(boundCheck < adoptCheck, 'the existing binding must be honoured first')
-    assert.ok(
-      /if \(currentRef !== bound\) navigate\(conversationUrl\(provider, bound\)\)/.test(body),
-      'a bound Session must be navigated back to its conversation',
-    )
+    // The Session machine is exercised behaviourally in guest-lifecycle.test.mjs;
+    // here only the invariant that restoring wins over adoption is kept.
+    const reconcile = bundle.slice(bundle.indexOf('async function reconcile(ctx)'), bundle.indexOf('function safeUrl('))
+    const boundAt = reconcile.indexOf('if (bound !== null)')
+    const adoptAt = reconcile.indexOf('await adoptIfUnowned(ctx, providerId, ref)')
+    assert.ok(boundAt > -1 && adoptAt > boundAt, 'an existing binding must be honoured before any adoption')
+    assert.ok(reconcile.slice(boundAt, adoptAt).includes('navigate(conversationUrl(provider, bound), ctx)'))
   })
 
   it('never lets the URL poll steal a conversation that is already owned', () => {
@@ -600,23 +610,13 @@ describe('desktop guest channel', () => {
     // the active Session at whatever the guest was showing, which during a restore
     // is the old conversation — the navigation has not landed yet — so the poll
     // undid the restore.
-    const at = bundle.indexOf('function observeUrl(')
+    const at = bundle.indexOf('function observeUrl(ctx, record =')
     assert.ok(at > -1)
-    const body = bundle.slice(at, bundle.indexOf('async function adoptIfUnowned('))
-    assert.equal(
-      /void bind\(activeSessionId/.test(body),
-      false,
-      'observeUrl must not bind unconditionally',
-    )
-    assert.ok(body.includes('adoptIfUnowned'), 'observeUrl must go through the unowned-only path')
-    const adopt = bundle.slice(
-      bundle.indexOf('async function adoptIfUnowned('),
-      bundle.indexOf('async function focusSession('),
-    )
-    assert.ok(
-      /if \(owner !== null && owner !== dshSessionId\) return/.test(adopt),
-      'a conversation owned by another Session must not be adopted',
-    )
+    const body = bundle.slice(at, bundle.indexOf('async function startNewConversation('))
+    assert.equal(/void bind\(\s*ctx\./.test(body), false, 'observeUrl must not bind unconditionally')
+    assert.ok(body.includes('adoptIfUnowned(ctx, provider.id, ref)'), 'observeUrl must go through the unowned-only path')
+    const adopt = bundle.slice(bundle.indexOf('async function adoptIfUnowned('), bundle.indexOf('function observeUrl('))
+    assert.ok(/if \(owner !== null && owner !== dshSessionId\) \{/.test(adopt), 'a conversation owned by another Session must not be adopted')
   })
 
   it('compares Session ids in one canonical form', () => {
@@ -756,10 +756,10 @@ describe('desktop guest channel', () => {
   it('keeps hide and show idempotent so a redundant pass cannot blink', () => {
     // Re-setting a property that already holds that value on a <webview>'s
     // container can still re-composite, which reads as a flicker.
-    const at = bundle.indexOf('function hideOverlay()')
+    const at = bundle.indexOf('function hideOverlay(record = guest)')
     assert.ok(at > -1)
     const body = bundle.slice(at, bundle.indexOf('function showOverlay('))
-    assert.ok(body.includes("if (guest.container.style.display === 'none')"), 'hide must check first')
+    assert.ok(body.includes("if (box.style.display === 'none')"), 'hide must check first')
     assert.ok(body.indexOf('return') < body.indexOf("style.display = 'none'"), 'the check must return early')
     assert.ok(bundle.includes("if (style.display !== 'block') {"))
   })
@@ -832,12 +832,15 @@ describe('desktop guest channel', () => {
     // Save is refused off-origin.
     assert.match(
       bundle,
-      /async function saveGuestSession[\s\S]{0,600}?if \(!onProviderOrigin\(guest\.element, provider\)\) return/,
+      /async function saveGuestSession[\s\S]{0,800}?if \(!onProviderOrigin\(element, provider\)\) return/,
     )
+    // Async race fence: state read from an old guest generation is discarded.
+    assert.match(bundle, /if \(record\.generation !== generation[\s\S]{0,160}?return/)
+    assert.match(bundle, /if \(!onProviderOrigin\(element, provider\)\) return\s*\n\s*if \(typeof raw !== 'string'/)
     // Restore is deferred, not consumed, off-origin.
     assert.match(
       bundle,
-      /if \(record\.storageState !== 'pending'\) return\s*\n\s*if \(!onProviderOrigin\(element, provider\)\) return/,
+      /if \(record\.storageState === 'pending'\) \{\s*\n\s*if \(!onProviderOrigin\(element, provider\)\) return/,
     )
   })
 })
