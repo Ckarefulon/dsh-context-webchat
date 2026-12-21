@@ -173,17 +173,57 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
   }
   const status = { ...sessions }
   const bodyRefs = {}
+  // A real custom element named <webview>: it can be appended to the jsdom DOM
+  // (so the plugin's attach step and removal are exercised) while carrying the
+  // fake methods Electron's webview would expose.
+  class FakeWebview extends window.HTMLElement {
+    constructor() {
+      super()
+      this.leaseId = (window.__leasesTail && window.__leasesTail()) ?? ''
+      if (window.__registerFake) window.__registerFake(this)
+      this.loadCalls = []
+      this.reloadCalls = 0
+      this.scripts = []
+      this.insertCalls = []
+      this._listeners = new Map()
+      this._url = 'about:blank'
+      this.attrs = {}
+    }
+    setAttribute(name, value) { this.attrs[name] = String(value); super.setAttribute(name, value) }
+    addEventListener(type, fn) { super.addEventListener(type, fn) }
+    emit(type) { this.dispatchEvent(new window.Event(type)) }
+    getURL() { return this._url }
+    loadURL(next) { this.loadCalls.push(next); this._url = next; return Promise.resolve() }
+    reload() { this.reloadCalls += 1 }
+    executeJavaScript(script) {
+      this.scripts.push(script)
+      if (script.includes('isGuest')) return Promise.resolve(JSON.stringify({ storage: [['selected_model', 'glm-4']], cookie: 'sid=guest', isGuest: guest }))
+      if (script.includes('var state =')) return Promise.resolve(JSON.stringify({ stored: 1 }))
+      return Promise.resolve('')
+    }
+    insertText(text) { this.insertCalls.push(text) }
+    sendInputEvent() {}
+    selectAll() {}
+    delete() {}
+    setUserAgent() {}
+    remove() { this.removed = true; this._url = 'about:blank'; super.remove() }
+  }
+  window.customElements.define('x-webview', FakeWebview)
+  const realCreateElement = window.document.createElement.bind(window.document)
+  window.document.createElement = (name, options) => realCreateElement(name === 'webview' ? 'x-webview' : name, options)
+  const created = []
   const elementFor = (lease) => {
-    const fake = createFakeWebview({ guest })
-    // Replace the child with the fake's real element surface.
-    fake.element.attrs = {}
-    fake.element.style = {}
-    fake.leaseId = lease.lease
-    fake.partition = lease.partition
-    webviews.push(fake)
-    return fake.element
+    const el = window.document.createElement('webview')
+    created.push(el)
+    el.leaseId = lease.lease
+    el.partition = lease.partition
+    el._url = 'about:blank'
+    webviews.push(el)
+    return el
   }
 
+  window.__registerFake = (el) => { const lease = leases[leases.length - 1]; el.leaseId = lease?.lease ?? ''; el.partition = lease?.partition ?? ''; created.push(el); webviews.push(el) }
+  window.__leasesTail = () => leases[leases.length - 1]?.lease ?? ''
   const bundle = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
   let registered
   const fakeWindow = {
@@ -200,17 +240,6 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
     throw new Error('unexpected require: ' + name)
   }
   const overlayHost = window.document.body
-  const realCreate = window.document.createElement.bind(window.document)
-  const created = []
-  window.document.createElement = (name) => {
-    if (name === 'webview') {
-      const lease = leases[leases.length - 1]
-      const el = elementFor(lease)
-      created.push(el)
-      return el
-    }
-    return realCreate(name)
-  }
   const run = new Function('window', 'navigator', 'document', 'matchMedia', 'fetch', 'localStorage', bundle)
   run(fakeWindow, window.navigator, window.document, mm, fetchStub, window.localStorage)
 
@@ -542,6 +571,32 @@ test('after this Session acts (fills the composer), the new conversation becomes
     for (let i = 0; i < 6; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
     assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/second-window')
   } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+test('the acquired webview is attached to the visible overlay container and moved with the measured pane', { skip }, async () => {
+  const h = await boot({ snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } } })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    assert.ok(el !== undefined, 'guest element was not created')
+    await h.act(async () => { el.emit('dom-ready') })
+    await flush(h.act, 120)
+    const overlay = h.document.querySelector('[data-dsh-context-webchat-overlay]')
+    assert.ok(overlay !== null, 'overlay container missing')
+    assert.equal(overlay.contains(el), true, 'the webview was never appended to the overlay: this is the blank white page')
+    assert.equal(overlay.children.length, 1)
+    assert.equal(el.getAttribute('src'), 'about:blank#' + el.leaseId)
+    // The picker is still open at this point in the harness (mock body rect is
+    // zero), so showing is parked; once it is unhidden the element must remain
+    // an attached child rather than being detached by a show/hide cycle.
+    assert.notEqual(el.parentElement, null)
+  } finally {
+    await h.unmount('s-a')
     await h.finish()
     h.window.localStorage.clear()
   }

@@ -131,28 +131,28 @@ test('a whole-turn tick covers every row, fields or no fields', () => {
   }
 })
 
-test('the default choice is a real field set out of the box', () => {
-  // The regression behind the checkbox mess: an empty default meant every box
-  // rendered off, and nothing could be turned on. `loadTurnPreset` resolves a
-  // named preset through the table, so a default that is not in the table, or a
-  // table lookup that misses, shows up here rather than as a blank view.
+test('the turn view has no default selection out of the box', () => {
+  // Opening the turn view must not tick rows for the user; the default is empty
+  // even when an older build left a populated preset in localStorage.
   const choice = loadTurnPreset()
   assert.equal(choice.preset, TURN_PRESET_DEFAULT)
-  assert.deepEqual(choice.fields, TURN_PRESETS.standard)
-  assert.ok(choice.fields.length > 0, 'an empty default choice disables the whole view')
-  assert.ok(choice.fields.includes('input'))
-  assert.ok(choice.fields.includes('final'))
-  assert.ok(choice.fields.includes('process'))
-  assert.equal(choice.fields.includes('detail'), false, 'detail is the expensive kind; it is not on by default')
-})
-
-test('the default names a preset that exists', () => {
-  // A typo in either the default's name or the table's keys silently produces an
-  // empty field array, because `TURN_PRESETS[name]` is `undefined` and every
-  // `.includes` on it is false. That is the shape of the bug this guards.
-  assert.ok(TURN_PRESET_DEFAULT in TURN_PRESETS, `"${TURN_PRESET_DEFAULT}" is not a preset`)
-  for (const fields of Object.values(TURN_PRESETS)) {
-    assert.ok(Array.isArray(fields) && fields.length > 0)
+  assert.deepEqual(choice.fields, [])
+  assert.equal(TURN_PRESET_DEFAULT, 'none')
+  assert.deepEqual(TURN_PRESETS.none, [])
+  // The named sets stay available as explicit helpers for callers that ask.
+  assert.deepEqual(TURN_PRESETS.minimal, ['input', 'final'])
+  assert.deepEqual(TURN_PRESETS.standard, ['input', 'final', 'process'])
+  assert.deepEqual(TURN_PRESETS.full, ['input', 'final', 'process', 'detail'])
+  const previous = globalThis.window
+  try {
+    const storage = new Map([['dsh-context-webchat.turnPreset', JSON.stringify({ preset: 'full' })]])
+    globalThis.window = { localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } }
+    // A stale saved preset must not be restored or preferred.
+    const stale = loadTurnPreset()
+    assert.equal(stale.preset, 'none')
+    assert.deepEqual(stale.fields, [])
+  } finally {
+    globalThis.window = previous
   }
 })
 

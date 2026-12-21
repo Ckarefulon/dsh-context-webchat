@@ -40,7 +40,9 @@ const advanced = JSON.parse(readFileSync(join(here, 'fixtures', 'real-advanced.j
  * Boot jsdom, the bundle and a fake host, then hand back the tools to drive it.
  * @returns `{ document, window, React, act, click, open }`.
  */
+const fetchLogPlaceholder = null
 async function harness({ provider = 'deepseek' } = {}) {
+  const fetchLog = []
   const { JSDOM } = await import('file://' + join(TOOLS, 'jsdom', 'lib', 'api.js').replaceAll('\\', '/'))
   const React = (await import('file://' + join(TOOLS, 'react', 'index.js').replaceAll('\\', '/'))).default
   const { createRoot } = await import('file://' + join(TOOLS, 'react-dom', 'client.js').replaceAll('\\', '/'))
@@ -98,9 +100,10 @@ async function harness({ provider = 'deepseek' } = {}) {
   }
   // The host answers the advanced request with the advanced set: serving one
   // fixed payload regardless of the query hides every re-fetch bug.
-  const fetchStub = async (url) => ({
-    json: async () => (String(url).includes('advanced=1') ? advanced : plain),
-  })
+  const fetchStub = async (url) => {
+    fetchLog.push(String(url))
+    return { ok: true, status: 200, json: async () => (String(url).includes('advanced=1') ? advanced : plain) }
+  }
   const run = new Function('window', 'navigator', 'document', 'matchMedia', 'fetch', 'localStorage', source)
   run(
     fakeWindow, window.navigator,
@@ -179,7 +182,7 @@ async function harness({ provider = 'deepseek' } = {}) {
     await click(tab)
   }
 
-  return { window, document, React, act, click, pressShift, releaseShift, root: reactRoot, openPicker, openTurns }
+  return { window, document, React, act, click, pressShift, releaseShift, root: reactRoot, openPicker, openTurns, fetchLog }
 }
 
 test('the picker draws rows and a view strip', { skip }, async () => {
@@ -213,122 +216,125 @@ test('a first run shows the site chooser, and choosing a site opens the quote li
   }
 })
 
-test('the turn view draws turns, and their boxes read the turn default', { skip }, async () => {
-  const { document, act, root, openPicker, openTurns } = await harness()
+test('the turn view opens with nothing selected, even with a stale saved preset', { skip }, async () => {
+  const { window, document, act, click, root, openPicker, openTurns } = await harness()
   try {
+    // Even if a previous build saved "standard" or "full" in this browser,
+    // opening the turn view must not restore it and tick rows for the user.
+    window.localStorage.setItem('dsh-context-webchat.turnPreset', JSON.stringify({ preset: 'full' }))
     await openPicker()
     await openTurns()
     const turns = [...document.querySelectorAll('.dswc-turn')]
     assert.ok(turns.length > 0, 'the turn view drew no turns')
-
-    // The default is 标准: input, final and process on, detail off. A box that
-    // reads the *selection* instead draws every one of them off, because nothing
-    // is selected until the reader picks something.
+    assert.equal(ticked(document).length, 0, 'opening the turn view auto-selected rows')
+    assert.equal(document.querySelector('.dswc-toolbar .dswc-muted')?.textContent, 'picker.selected')
     for (const turn of turns) {
-      const fields = Object.fromEntries([...turn.querySelectorAll('.dswc-field')].map((node) => [
-        node.getAttribute('data-field'),
-        node.querySelector('input[type="checkbox"]').checked,
-      ]))
-      assert.equal(fields.input, true, '「用户输入」 is not ticked on a fresh turn view')
-      assert.equal(fields.final, turn.querySelector('.dswc-turnFields') !== null)
-      assert.equal(fields.process, true, '「过程对话」 is not ticked on a fresh turn view')
-      assert.equal(fields.detail, false, '「详细内容」 is on by default')
+      assert.equal(turn.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false')
+      for (const box of turn.querySelectorAll('.dswc-field')) {
+        assert.equal(box.getAttribute('data-state'), 'off', box.getAttribute('data-field') + ' was ticked on opening')
+        assert.equal(box.querySelector('input[type="checkbox"]').checked, false)
+      }
     }
+    // Returning to messages and back to turns still selects nothing new.
+    await click([...document.querySelectorAll('.dswc-segment')].find((node) => node.textContent.includes('view.messages')))
+    await openTurns()
+    assert.equal(ticked(document).length, 0, 'switching back to turns auto-selected rows')
   } finally {
+    window.localStorage.removeItem('dsh-context-webchat.turnPreset')
     await act(async () => { root.unmount() })
   }
 })
 
-test('a turn has a whole-turn tick beside its four kind boxes', { skip }, async () => {
-  // The two controls coexist on purpose and answer different questions: the
-  // turn tick says "all of this turn", the four boxes say which kinds. Folding
-  // a turn must never tick it, and ticking it must not remove the boxes.
+test('a turn has a whole-turn tick beside its four kind boxes; only explicit clicks select', { skip }, async () => {
   const { document, act, click, root, openPicker, openTurns } = await harness()
   try {
     await openPicker()
     await openTurns()
-    const turn = [...document.querySelectorAll('.dswc-turn')].at(-1)
+    const turns = [...document.querySelectorAll('.dswc-turn')]
+    const turn = turns.at(-1)
     const pick = turn.querySelector('.dswc-turnPick')
     const caret = turn.querySelector('.dswc-caret')
     assert.ok(pick !== null, 'no whole-turn tick')
     assert.ok(caret !== null, 'no fold control')
     assert.equal(pick.getAttribute('role'), 'checkbox')
-    // Opening the turn view applies the default for real: this turn carries
-    // 用户输入, 最终输出 and 过程对话, so its whole-turn box reads ticked. A box
-    // that read the choice but left the selection empty is the bug this test
-    // now guards the other way round.
-    assert.equal(pick.getAttribute('aria-checked'), 'true')
+    assert.equal(pick.getAttribute('aria-checked'), 'false', 'a fresh turn came pre-ticked')
     assert.equal(turn.querySelectorAll('.dswc-field').length, 4, 'the four kind boxes are gone')
+    assert.equal(ticked(document).length, 0, 'nothing was clicked, yet rows are ticked')
 
-    // The fold is a separate button and does not tick anything: a ticked turn
-    // stays ticked while it opens, and its rows really are the ticks the boxes
-    // claim.
+    // The fold is a separate button and does not tick anything.
     await click(caret)
     const folded = [...document.querySelectorAll('.dswc-turn')].at(-1)
-    assert.equal(folded.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'true',
-      'folding a turn changed its tick')
+    assert.equal(folded.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false', 'folding a turn ticked it')
     assert.equal(folded.querySelector('.dswc-turnRows') !== null, true, 'the fold did not open the rows')
     const openedRows = [...folded.querySelectorAll('.dswc-turnRows .dswc-row')]
     assert.equal(openedRows.length > 0, true, 'the opened turn has no rows')
-    assert.equal(openedRows.every((node) => node.getAttribute('aria-checked') === 'true'), true,
-      'the default ticked the boxes but not the rows they claim to cover')
+    assert.equal(openedRows.every((node) => node.getAttribute('aria-checked') === 'false'), true)
+    assert.equal(ticked(document).length, 0, 'expanding a turn ticked its rows')
 
-    // Unticking the whole turn clears every row it carries, and the kind boxes
-    // then read empty for the kinds that have rows. 详细内容 stays off here
-    // because 「高级」 is off: there are no detail rows to cover, and asking for
-    // the expensive row set as a side effect of one click is not what the tick
-    // means.
+    // Ticking the whole turn ticks every row of that turn and only that turn.
     const target = [...document.querySelectorAll('.dswc-turn')].at(-1)
     await click(target.querySelector('.dswc-turnPick'))
-    const cleared = [...document.querySelectorAll('.dswc-turn')].at(-1)
-    assert.equal(cleared.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false')
-    const empty = Object.fromEntries([...cleared.querySelectorAll('.dswc-field')].map((node) => [
-      node.getAttribute('data-field'), node.getAttribute('data-state'),
-    ]))
-    assert.equal(Object.values(empty).every((state) => state === 'off'), true,
-      `untick left ${JSON.stringify(empty)}`)
-    assert.deepEqual(
-      [...cleared.querySelectorAll('.dswc-turnRows .dswc-row')]
-        .filter((node) => node.getAttribute('aria-checked') === 'true'),
-      [],
-      'the turn head went unticked but its rows were still selected',
-    )
-
-    // And ticking it again covers all of its rows.
-    await click(cleared.querySelector('.dswc-turnPick'))
     const whole = [...document.querySelectorAll('.dswc-turn')].at(-1)
     assert.equal(whole.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'true')
+    const expectedIds = new Set([...whole.querySelectorAll('.dswc-row')].map((node) => node.getAttribute('data-id')))
+    assert.equal(expectedIds.size > 0, true)
+    for (const row of whole.querySelectorAll('.dswc-row')) assert.equal(row.getAttribute('aria-checked'), 'true')
+    for (const other of turns.slice(0, -1)) {
+      assert.equal(other.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false', 'ticking one turn affected another')
+    }
     const states = Object.fromEntries([...whole.querySelectorAll('.dswc-field')].map((node) => [
       node.getAttribute('data-field'), node.getAttribute('data-state'),
     ]))
-    assert.equal(states.input, 'on', `the whole-turn tick left 用户输入 ${states.input}`)
-    assert.equal(states.final, 'on', `the whole-turn tick left 最终输出 ${states.final}`)
-    assert.equal(states.process, 'on', `the whole-turn tick left 过程对话 ${states.process}`)
-    assert.equal(states.detail, 'off', '高级 is off, so there are no detail rows to cover')
+    assert.equal(states.input, 'on')
+    assert.equal(states.final, 'on')
+    assert.equal(states.process, 'on')
+    assert.equal(states.detail, 'off', 'ticking a turn must not request expensive detail rows')
+
+    // Unticking the whole turn clears every row it carries and all its boxes.
+    await click(whole.querySelector('.dswc-turnPick'))
+    const cleared = [...document.querySelectorAll('.dswc-turn')].at(-1)
+    assert.equal(cleared.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false')
+    assert.equal(cleared.querySelectorAll('.dswc-turnRows .dswc-row[aria-checked="true"]').length, 0)
+    assert.equal([...cleared.querySelectorAll('.dswc-field')].every((node) => node.getAttribute('data-state') === 'off'), true)
+    assert.equal(ticked(document).length, 0)
   } finally {
     await act(async () => { root.unmount() })
   }
 })
 
-test('详细内容 can be ticked while the turn has no detail rows yet', { skip }, async () => {
-  const { document, act, root, openPicker, openTurns } = await harness()
+test('a field box ticks that kind only in its turn; detail is fetched only after an explicit click', { skip }, async () => {
+  const { document, act, click, root, openPicker, openTurns, fetchLog } = await harness()
   try {
     await openPicker()
     await openTurns()
-    const turn = [...document.querySelectorAll('.dswc-turn')].at(-1)
-    const box = [...turn.querySelectorAll('.dswc-field')].find((node) => node.getAttribute('data-field') === 'detail')
-    assert.ok(box !== undefined, 'no 详细内容 box')
-    const input = box.querySelector('input[type="checkbox"]')
-    assert.equal(input.disabled, false, '详细内容 is disabled, so it can never be asked for')
-    assert.equal(input.checked, false)
-
-    await act(async () => { input.click() })
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)) })
-
-    const after = [...document.querySelectorAll('.dswc-turn')].at(-1)
-    const afterBox = [...after.querySelectorAll('.dswc-field')].find((node) => node.getAttribute('data-field') === 'detail')
-    assert.equal(afterBox.querySelector('input[type="checkbox"]').checked, true, 'the tick did not survive a render')
+    assert.equal(fetchLog.some((url) => String(url).includes('advanced=1')), false, 'merely opening turns fetched detail rows')
+    const turns = () => [...document.querySelectorAll('.dswc-turn')]
+    const newest = turns().at(-1)
+    const inputBox = newest.querySelector('.dswc-field[data-field="input"]')
+    assert.equal(inputBox.querySelector('input[type="checkbox"]').checked, false)
+    await click(inputBox.querySelector('input[type="checkbox"]'))
+    const afterInput = turns().at(-1)
+    assert.equal(afterInput.querySelector('.dswc-field[data-field="input"]').getAttribute('data-state'), 'on', 'clicking 用户输入 did not tick it')
+    assert.equal(afterInput.querySelector('.dswc-field[data-field="process"]').getAttribute('data-state'), 'off', 'clicking 用户输入 ticked unrelated kinds')
+    for (const other of turns().slice(0, -1)) {
+      assert.equal(other.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false', 'editing a field in one turn touched another turn')
+    }
+    // Detail rows arrive only when the detail box is clicked; the arriving rows
+    // start unticked, and the box reads on because the rows are really ticked.
+    const detailBox = afterInput.querySelector('.dswc-field[data-field="detail"]')
+    assert.equal(detailBox.querySelector('input[type="checkbox"]').checked, false)
+    assert.equal(detailBox.querySelector('input[type="checkbox"]').disabled, false)
+    await act(async () => { detailBox.querySelector('input[type="checkbox"]').click() })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)) })
+    assert.equal(fetchLog.some((url) => String(url).includes('advanced=1')), true, 'clicking detail did not fetch detail rows')
+    const withDetail = turns().at(-1)
+    const afterBox = withDetail.querySelector('.dswc-field[data-field="detail"]')
+    assert.equal(afterBox.querySelector('input[type="checkbox"]').checked, true, 'the detail tick did not survive a render')
     assert.equal(afterBox.getAttribute('data-state'), 'on', 'the drawn box disagrees with the control')
+    // Only this turn gained the detail rows: older turns remain unticked.
+    for (const other of turns().slice(0, -1)) {
+      assert.equal(other.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'false', 'fetching detail auto-selected other turns')
+    }
   } finally {
     await act(async () => { root.unmount() })
   }
@@ -430,10 +436,7 @@ test('a shift range gives a mixed span one state instead of flipping each row', 
   }
 })
 
-test('the four default boxes sit on the turn view\'s strip, not in a popup', { skip }, async () => {
-  // The strip is where 「选末尾 10」 is in the message view. The turn view's
-  // default is the same four checkboxes a turn row carries, put there directly:
-  // no 「默认选择」 button, no popup, no extra preset buttons.
+test('the turn strip shows four unselected batch boxes, not a persistent default', { skip }, async () => {
   const { document, act, root, openPicker, openTurns } = await harness()
   try {
     await openPicker()
@@ -442,96 +445,71 @@ test('the four default boxes sit on the turn view\'s strip, not in a popup', { s
     assert.ok([...bar.querySelectorAll('button')]
       .some((node) => node.textContent.includes('action.lastWithCount')),
     'the message view lost its 选末尾 control')
-
     await openTurns()
     const turnBar = document.querySelector('.dswc-viewBar')
     const group = turnBar.querySelector('.dswc-defaultFields')
-    assert.ok(group !== null, 'the turn view has no default boxes on its strip')
+    assert.ok(group !== null, 'the turn view has no kind boxes on its strip')
     const boxes = [...group.querySelectorAll('.dswc-field')]
     assert.equal(boxes.length, 4, 'the strip does not hold the four kind boxes')
-    const states = Object.fromEntries(boxes.map((node) => [
-      node.getAttribute('data-field'), node.getAttribute('data-state'),
-    ]))
-    assert.deepEqual(states, { input: 'on', final: 'on', process: 'on', detail: 'off' })
-    // The old button and its popup are gone.
-    assert.equal([...turnBar.querySelectorAll('button')]
-      .some((node) => node.textContent.includes('picker.turnDefault')), false,
-    'a 「默认选择」 button is still on the strip')
-    assert.equal(turnBar.querySelector('.dswc-menu'), null, 'the default still opens a popup')
-    // And no preset buttons were added: the strip carries the four boxes only.
+    const states = Object.fromEntries(boxes.map((node) => [node.getAttribute('data-field'), node.getAttribute('data-state')]))
+    assert.deepEqual(states, { input: 'off', final: 'off', process: 'off', detail: 'off' }, 'a strip box starts selected without the reader choosing it')
+    for (const box of boxes) assert.equal(box.querySelector('input[type="checkbox"]').checked, false)
     assert.equal(group.querySelectorAll('button').length, 0, 'the default group grew extra buttons')
   } finally {
     await act(async () => { root.unmount() })
   }
 })
 
-test('unchecking a kind on the strip unticks those rows in every turn', { skip }, async () => {
-  const { document, act, click, root, openPicker, openTurns } = await harness()
+test('clicking a kind on the turn strip explicitly selects it across listed turns and unchecking removes it', { skip }, async () => {
+  const { document, act, root, openPicker, openTurns } = await harness()
   try {
     await openPicker()
     await openTurns()
-    const kind = (scope, field) => scope.querySelector(`.dswc-field[data-field="${field}"]`)
+    const kind = (scope, field) => scope.querySelector('.dswc-field[data-field="' + field + '"]')
     const turns = () => [...document.querySelectorAll('.dswc-turn')]
-
-    // The default is applied for real on entry: the rows are ticked, so the
-    // boxes read full.
-    assert.equal(turns().every((turn) => kind(turn, 'process').getAttribute('data-state') === 'on'), true,
-      '过程对话 did not start ticked')
-
+    assert.equal(turns().every((turn) => kind(turn, 'process').getAttribute('data-state') === 'off'), true, '过程对话 started ticked by itself')
     const control = document.querySelector('.dswc-defaultFields .dswc-field[data-field="process"] input[type="checkbox"]')
-    assert.equal(control.checked, true)
+    assert.equal(control.checked, false, '过程对话 strip box started checked')
     await act(async () => { control.click() })
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)) })
-
+    // Strip box reads on from the real selection, not from a persisted default.
+    assert.equal(kind(document.querySelector('.dswc-defaultFields'), 'process').getAttribute('data-state'), 'on')
+    assert.equal(turns().every((turn) => kind(turn, 'process').getAttribute('data-state') === 'on'), true)
+    await act(async () => { control.click() })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)) })
     assert.equal(kind(document.querySelector('.dswc-defaultFields'), 'process').getAttribute('data-state'), 'off')
-    assert.equal(turns().every((turn) => kind(turn, 'process').getAttribute('data-state') === 'off'), true,
-      'a turn still claims a kind the strip was just told to drop')
-
-    // The rows themselves are gone, not only the wording: open the newest turn
-    // and read its assistant rows. Every assistant row but the last is 过程对话,
-    // and the last one is the 最终输出 that must stay ticked.
-    const newest = turns().at(-1)
-    await click(newest.querySelector('.dswc-caret'))
-    const opened = turns().at(-1)
-    const rows = [...opened.querySelectorAll('.dswc-turnRows .dswc-row')]
-    const assistants = rows.filter((node) => node.getAttribute('data-kind') === 'assistant')
-    assert.equal(assistants.length >= 2, true, 'the newest turn has too few assistant rows for this test')
-    assert.equal(assistants.slice(0, -1).some((node) => node.getAttribute('aria-checked') === 'true'), false,
-      'a 过程对话 row is still ticked after the strip dropped it')
-    assert.equal(assistants.at(-1).getAttribute('aria-checked'), 'true',
-      'dropping 过程对话 also dropped the 最终输出')
-    assert.equal(rows.find((node) => node.getAttribute('data-kind') === 'user').getAttribute('aria-checked'), 'true',
-      'dropping 过程对话 also dropped the 用户输入')
+    assert.equal(turns().every((turn) => kind(turn, 'process').getAttribute('data-state') === 'off'), true)
+    assert.equal([...turns()].some((turn) => turn.querySelector('.dswc-turnPick').getAttribute('aria-checked') === 'true'), false, 'unchecking the strip box left turns ticked')
   } finally {
     await act(async () => { root.unmount() })
   }
 })
 
-test('a turn edited by hand keeps its own kinds when the default changes', { skip }, async () => {
+test('a turn edited by hand is not changed by later actions on other turns', { skip }, async () => {
   const { document, act, click, root, openPicker, openTurns } = await harness()
   try {
     await openPicker()
     await openTurns()
     const turns = () => [...document.querySelectorAll('.dswc-turn')]
-    const kind = (turn, field) => turn.querySelector(`.dswc-field[data-field="${field}"]`)
-
-    // Clearing a whole turn is an edit: its four kinds become "none", which is
-    // not the default and so must survive a later default change.
+    const kind = (turn, field) => turn.querySelector('.dswc-field[data-field="' + field + '"]')
+    const input = (turn) => kind(turn, 'input').querySelector('input[type="checkbox"]')
     const newest = turns().at(-1)
-    await click(newest.querySelector('.dswc-turnPick'))
-    assert.equal(kind(newest, 'input').getAttribute('data-state'), 'off')
-
-    const control = document.querySelector('.dswc-defaultFields .dswc-field[data-field="process"] input[type="checkbox"]')
-    await act(async () => { control.click() })
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)) })
-
-    const first = turns()[0]
-    const last = turns().at(-1)
-    assert.equal(kind(first, 'process').getAttribute('data-state'), 'off', 'the default did not reach an untouched turn')
-    assert.equal(kind(first, 'input').getAttribute('data-state'), 'on')
-    assert.equal(kind(last, 'input').getAttribute('data-state'), 'off', 'a hand-cleared turn was reticked by the default')
-    assert.equal(kind(last, 'final').getAttribute('data-state'), 'off')
+    await click(input(newest))
+    assert.equal(kind(turns().at(-1), 'input').getAttribute('data-state'), 'on')
+    assert.equal(kind(turns().at(-1), 'process').getAttribute('data-state'), 'off')
+    assert.equal(kind(turns().at(-1), 'final').getAttribute('data-state'), 'off')
+    assert.equal(turns().slice(0, -1).some((turn) => turn.querySelector('.dswc-turnPick').getAttribute('aria-checked') !== 'false'), false)
+    const previous = turns().at(-2)
+    await click(previous.querySelector('.dswc-turnPick'))
+    assert.equal(previous.querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'true')
+    assert.equal(kind(turns().at(-1), 'input').getAttribute('data-state'), 'on')
+    assert.equal(kind(turns().at(-1), 'process').getAttribute('data-state'), 'off', 'editing another turn changed the newest turn')
+    await click(input(turns().at(-1)))
+    assert.equal(kind(turns().at(-1), 'input').getAttribute('data-state'), 'off')
+    assert.equal(turns().at(-2).querySelector('.dswc-turnPick').getAttribute('aria-checked'), 'true')
+    assert.equal(kind(turns().at(-2), 'input').getAttribute('data-state'), 'on')
   } finally {
     await act(async () => { root.unmount() })
   }
 })
+

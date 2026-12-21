@@ -139,12 +139,15 @@ left in place; delete that directory to remove them too.
      is cleared. Keep Shift down and click again to move the span's far end; let
      go of Shift and the next Shift-click starts a new range. 「全选」「清除」
      「重新读取」「附上说明」 and 「选末尾 N」 are on the strip under the top one.
-   - **「轮次」** groups the session into turns — one per human message. A turn
-     has **two independent controls**: a tick at its head that takes **the whole
-     turn** in one click, and the four kind boxes (**用户输入**, **最终输出**,
-     **过程对话**, **详细内容**) that narrow it to those kinds. The same four
-     boxes sit on the strip above the list and set the default for every turn
-     nobody has edited.
+   - **「轮次」** groups the session into turns — one per human message. It opens
+     with **nothing ticked**: no preset is restored from a previous run and no
+     rows are selected automatically. A turn has **two independent controls**:
+     a tick at its head that takes **the whole turn** in one click, and the four
+     kind boxes (**用户输入**, **最终输出**, **过程对话**, **详细内容**) that
+     narrow it to those kinds. The same four boxes sit on the strip above the
+     list as explicit **batch actions** for the turns currently listed — they
+     also start unchecked; clicking one selects that kind, clicking again clears
+     it.
 
    Both views tick the **same** selection, so switching views never changes what
    is about to be sent. The list holds your turns, the assistant's replies,
@@ -175,15 +178,19 @@ The four turn kinds are:
 | **过程对话** | The turn's *other* assistant replies, plus the questions asked and the todo list. |
 | **详细内容** | Thinking, tool calls and results, commands, compaction summaries — by far the largest. |
 
-The four kind boxes on the turn view's strip set which kinds every turn
-contributes, starting at **标准** (the first three). They are remembered between
-launches, and they are the *only* source of truth: a turn you have not touched
-follows them, and changing one of the boxes ticks or unticks those rows in every
-such turn at once — not just the wording. A turn you ticked by hand keeps its own
-choice and is left alone.
+Nothing is selected when the turn view opens. An old `dsh-context-webchat.turnPreset`
+entry in browser storage is ignored; a new session does not pre-tick input,
+final output or working dialogue. Tick a whole turn at its head, or expand a
+turn and tick only the kinds you want. Per-turn ticks add only that turn's rows
+and do not affect other turns. The four boxes on the strip are a convenience for
+explicitly selecting or clearing a kind across the turns currently listed, like
+「全选」; they have no persistent "default" meaning and reset to unchecked on a
+fresh open.
 
 详细内容 is the one that costs megabytes, so it is also the one the plugin does
-not fetch until a turn actually asks for it.
+not fetch until you explicitly tick that kind on a turn (or enable 高级 in the
+message view). Arriving detail rows start unticked apart from the kind you asked
+for; no other turn is touched.
 
 ## DeepSeek
 

@@ -326,9 +326,9 @@ window.__ModuleLoader__.load({
 			'view.messages': '消息',
 			'view.messagesHint': '按条引用：单击切换这一条；先点第一行，再按住 Shift 点另一行，中间整段变成同一个状态（以点的那一行为准）——不松开再点可移动终点，松开 Shift 就是新的一批。',
 			'view.turns': '轮次',
-			'view.turnsHint': '按轮引用：轮首的勾选框一次勾选整轮；展开后还能按「用户输入 / 最终输出 / 过程对话 / 详细内容」单独选。',
+			'view.turnsHint': '按轮引用：打开时没有勾选任何内容。轮首可一次勾选整轮，展开后可按「用户输入 / 最终输出 / 过程对话 / 详细内容」单独勾选；只有你点的内容才会被引用。',
 			'picker.refreshHint': '重新读取这个会话（不会丢掉已选内容之外的其他设置）',
-			'picker.turnDefaultHint': '每一轮默认引用哪几类内容；改它就是改每一轮没人单独改过的那些，四种内容会立刻真的勾上或取消。',
+			'picker.turnDefaultHint': '打开轮次时默认什么都不勾选。这里的四个框也是批量操作：点一下，会对当前列出的所有轮次加上或取消这一类内容。',
 			'picker.preset.minimal': '最小',
 			'picker.preset.standard': '标准',
 			'picker.preset.full': '全量',
@@ -340,7 +340,7 @@ window.__ModuleLoader__.load({
 			'picker.field.process': '过程对话',
 			'picker.field.processHint': '这一轮里除最后一段以外的助手回复，以及助手向你提的问题和待办清单。',
 			'picker.field.detail': '详细内容',
-			'picker.field.detailHint': '思考过程、工具调用与结果、命令、压缩摘要 —— 体积最大，默认不含。',
+			'picker.field.detailHint': '思考过程、工具调用与结果、命令、压缩摘要 —— 体积最大，默认不勾选；点开会单独取回详细内容。',
 			'picker.turnNo': '#{n}',
 			'picker.turnFold': '展开/收起这一轮的内容',
 			'picker.turnPickHint': '勾选整轮：这一轮的全部内容（仍可按下面四种内容单独调整）',
@@ -455,9 +455,9 @@ window.__ModuleLoader__.load({
 			'view.messages': 'Messages',
 			'view.messagesHint': 'Quote row by row: click flips one row; click the first row, then hold Shift and click another to give the whole span one state (the row you click decides which) — click again to move the far end, let go of Shift to start a new batch.',
 			'view.turns': 'Turns',
-			'view.turnsHint': 'Quote turn by turn: choose which kinds of content each turn contributes.',
+			'view.turnsHint': 'Quote turn by turn: nothing is selected on opening. Tick a whole turn, or expand it and pick individual kinds; only what you choose is quoted.',
 			'picker.refreshHint': 'Read this session again',
-			'picker.turnDefaultHint': 'Which kinds every turn contributes by default: changing it retargets the rows of every turn you have not edited by hand.',
+			'picker.turnDefaultHint': 'Nothing is ticked when the turn view opens. These four boxes are also batch actions: clicking one adds or removes that kind across all turns currently listed.',
 			'picker.preset.minimal': 'Minimal',
 			'picker.preset.standard': 'Standard',
 			'picker.preset.full': 'Everything',
@@ -469,7 +469,7 @@ window.__ModuleLoader__.load({
 			'picker.field.process': 'Working dialogue',
 			'picker.field.processHint': 'The earlier assistant replies of this turn, plus the questions asked and the todo list.',
 			'picker.field.detail': 'Detail',
-			'picker.field.detailHint': 'Thinking, tool calls and results, commands, compaction summaries — by far the largest, off by default.',
+			'picker.field.detailHint': 'Thinking, tool calls and results, commands, compaction summaries — by far the largest; never ticked by default. Clicking fetches detail rows.',
 			'picker.turnNo': '#{n}',
 			'picker.turnFold': 'Fold or unfold this turn',
 			'picker.turnPickHint': 'Tick the whole turn — every row it carries (the four boxes below still narrow it)',
@@ -1996,6 +1996,11 @@ window.__ModuleLoader__.load({
 					}, URL_POLL_MS)
 					record.timer.unref?.()
 					record.poller.unref?.()
+					// The overlay is created at tab open; the guest only becomes a child
+					// of it once the desktop lease has been granted. Without this append
+					// the overlay stays an empty transparent-on-white box and the webview
+					// never exists in the document, so nothing can paint.
+					record.container.appendChild(element)
 					guests.set(providerId, record)
 					if (isOwner(ctx) && ctx.providerId === providerId) attachGuest(providerId, ctx)
 				} catch (error) {
@@ -3173,8 +3178,9 @@ window.__ModuleLoader__.load({
 		/** The four checkboxes a turn row carries, in reading order. */
 		const TURN_FIELDS = ['input', 'final', 'process', 'detail']
 
-		/** Named starting points for "which of the four kinds a turn contributes". */
+		/** Named sets of the four kinds a turn can contribute. */
 		const TURN_PRESETS = {
+			none: [],
 			minimal: ['input', 'final'],
 			standard: ['input', 'final', 'process'],
 			full: ['input', 'final', 'process', 'detail'],
@@ -3184,35 +3190,22 @@ window.__ModuleLoader__.load({
 		const TURN_PAGE_SIZE = 60
 
 		/** The preset a fresh install starts on. */
-		const TURN_PRESET_DEFAULT = 'standard'
+		const TURN_PRESET_DEFAULT = 'none'
 
 		/** Where the turn view's default choice is remembered. */
 		const TURN_PRESET_KEY = 'dsh-context-webchat.turnPreset'
 
 		/** Remembered across launches; falls back to the default, never throws. */
 		function loadTurnPreset() {
-			const fallback = { preset: TURN_PRESET_DEFAULT, fields: TURN_PRESETS[TURN_PRESET_DEFAULT] }
-			try {
-				const stored = window.localStorage.getItem(TURN_PRESET_KEY)
-				if (stored === null) return fallback
-				const parsed = JSON.parse(stored)
-				// A named preset is resolved through the table, not stored as a
-				// frozen field list, so redefining what 「标准」 means reaches every
-				// turn still following it.
-				if (typeof parsed?.preset === 'string' && parsed.preset in TURN_PRESETS) {
-					return { preset: parsed.preset, fields: TURN_PRESETS[parsed.preset] }
-				}
-				if (Array.isArray(parsed?.fields)) {
-					return {
-						preset: 'custom',
-						fields: TURN_PRESETS.full.filter((field) => parsed.fields.includes(field)),
-					}
-				}
-			} catch (error) {
-				// A blocked or corrupt store is not a reason to fail to render.
-			}
-			return fallback
+			// The turn view opens with nothing chosen. It does NOT restore an older
+			// "quote this much by default" preference from localStorage: that
+			// silently ticked hundreds of rows (and could even request detail rows)
+			// before the reader picked anything. The stored turnPreset key is
+			// intentionally ignored; the only selection that exists is what the
+			// reader ticks in this panel.
+			return { preset: TURN_PRESET_DEFAULT, fields: TURN_PRESETS[TURN_PRESET_DEFAULT] }
 		}
+
 
 		/**
 		 * Persist one default choice. A named preset is stored by name so a later
@@ -3221,16 +3214,12 @@ window.__ModuleLoader__.load({
 		 * @param preset - a key of {@link TURN_PRESETS}, or `'custom'`.
 		 * @param fields - the four-kind set, used when `preset` is `'custom'`.
 		 */
+		/** Retained for API compatibility; turn defaults are not persisted or applied automatically. */
 		function saveTurnPreset(preset, fields) {
-			try {
-				window.localStorage.setItem(TURN_PRESET_KEY, JSON.stringify({
-					preset,
-					fields: preset === 'custom' ? fields : undefined,
-				}))
-			} catch (error) {
-				// Same: the choice still applies for this session.
-			}
+			void preset
+			void fields
 		}
+
 
 		/**
 		 * The default each turn reports, without any per-turn state to migrate.
@@ -3528,8 +3517,6 @@ window.__ModuleLoader__.load({
 			const [turns, setTurns] = React.useState([])
 			const [expanded, setExpanded] = React.useState(() => new Set())
 			const [view, setView] = React.useState('messages')
-			// Which of the four kinds a turn contributes, until a turn is edited.
-			const [defaultChoice, setDefaultChoice] = React.useState(loadTurnPreset)
 			// Per-turn edits only, keyed by the turn's row id. Anything absent
 			// reads the default, which is what makes a changed default reach every
 			// untouched turn and leave the edited ones alone.
@@ -3796,9 +3783,10 @@ window.__ModuleLoader__.load({
 			// has been fetched, and deriving this from the rows instead made that box
 			// permanently disabled — you could not ask for detail without already
 			// having it. The choice is the input; the row set is the output.
+			// Detail rows cost megabytes and are fetched only when the reader
+			// explicitly asks for them on a turn (or turns on advanced in messages).
 			const wantsDetail = view === 'turns'
-				? defaultChoice.fields.includes('detail')
-					|| [...overrides.values()].some((fields) => fields.includes('detail'))
+				? [...overrides.values()].some((fields) => fields.includes('detail'))
 				: false
 			const needAdvanced = view === 'messages' ? advanced : wantsDetail
 
@@ -3953,37 +3941,15 @@ window.__ModuleLoader__.load({
 			// does not resurrect them. The turns are rebuilt from `messages` rather
 			// than read from the `turns` state, because state set by the effect above
 			// is not visible to this one in the same commit.
-			const appliedRowsRef = React.useRef(null)
-			React.useEffect(() => {
-				if (view !== 'turns' || messages === null) return
-				if (appliedRowsRef.current === messages) return
-				appliedRowsRef.current = messages
-				const grouped = groupTurns(messages)
-				const built = grouped.length <= TURN_PAGE_SIZE
-					? grouped
-					: grouped.slice(grouped.length - TURN_PAGE_SIZE)
-				setSelected((current) => {
-					let next = current
-					let changed = false
-					for (const turn of built) {
-						for (const id of idsForFields(turn, fieldsFor(defaultChoice.fields, overrides, turn.id))) {
-							if (next.has(id)) continue
-							if (!changed) {
-								next = new Set(current)
-								changed = true
-							}
-							next.add(id)
-						}
-					}
-					return changed ? next : current
-				})
-			}, [view, messages, defaultChoice, overrides])
+			// No effect ticks rows on entering the turn view, on a new fetch or when a
+			// default changes: opening 「轮次」 always starts with an empty selection,
+			// and only explicit clicks by the reader (a field box, a whole-turn tick,
+			// or a range) add anything. Detail rows, when requested, arrive unticked
+			// like every other row.
 
-			// Whether a kind is a choice the reader can still make, or a fact about
-			// the turn. An empty 「最终输出」 is a fact (the turn is still running);
-			// an empty 「详细内容」 is neither — it means the detail rows were not
-			// fetched, and ticking the box is exactly how you ask for them. So the
-			// box is always operable, and only the wording changes.
+			// What a field's rows are selected as right now: none / some / all. The
+			// checkbox is NOT derived from a saved preference; it reads the real
+			// selection so an untouched turn shows every box off until clicked.
 			const fieldState = React.useCallback((turn, field) => {
 				const ids = fieldIds(turn, field)
 				if (ids.length === 0) return 'empty'
@@ -3994,80 +3960,56 @@ window.__ModuleLoader__.load({
 				return 'mixed'
 			}, [selected])
 
-			// What a checkbox should *read* as, and what it *means*.
-			//
-			// There are two facts here and they are not the same one:
-			//
-			//   - `chosen`: which kinds this turn was asked to contribute. This is
-			//     the reader's choice, it comes from the default plus any override,
-			//     and it is what the checkbox shows and what the next fetch asks
-			//     for.
-			//   - `fieldState`: which of that kind's rows happen to be ticked in
-			//     `selected` right now. That is a consequence — of the choice, of
-			//     what the host returned, and of the reader having unticked one row
-			//     by hand in the message view.
-			//
-			// Driving the checkbox from `fieldState` is what made this view
-			// unreadable: nothing is in `selected` until rows exist, so every box
-			// rendered `off`, and a click that asked for a kind with no fetched rows
-			// (详细内容) was reverted by React on the next render. The choice decides
-			// the box; `fieldState` only decorates it with a half-tick when the
-			// selection disagrees.
 			const chosenFields = React.useCallback(
-				(turn) => fieldsFor(defaultChoice.fields, overrides, turn.id),
-				[defaultChoice, overrides],
+				(turn) => fieldsFor([], overrides, turn.id),
+				[overrides],
 			)
 
 			const fieldChecked = React.useCallback((turn, field) => {
 				const state = fieldState(turn, field)
-				// A half-ticked kind is a fact about the selection that the choice
-				// alone cannot express, so it wins where it exists.
 				if (state === 'mixed') return false
 				return chosenFields(turn).includes(field)
 			}, [chosenFields, fieldState])
 
-			// The four boxes on the strip are the default for every turn nobody has
-			// edited — that is what 「默认选择」 meant — so changing one of them has
-			// to move the rows of those turns in the same click. Otherwise the box
-			// says one thing and the quote does another, which is exactly how a
-			// ticked box came to send nothing and the turn head read half-ticked.
-			const setDefault = React.useCallback((fields) => {
-				const preset = Object.keys(TURN_PRESETS)
-					.find((name) => sameFields(TURN_PRESETS[name], fields)) ?? 'custom'
-				setDefaultChoice({ preset, fields })
-				saveTurnPreset(preset, fields)
-				setSelected((current) => {
-					let next = current
+			// The four boxes on the turn strip apply the checked kind set to the
+			// turns on screen, unedited by hand. With no default choice they all
+			// start off. Clicking one is an explicit batch action, just like
+			// 「全选」, and only affects rows that are currently present.
+			const setDefaultField = React.useCallback((field, on) => {
+				setOverrides((current) => {
+					const map = new Map(current)
 					for (const turn of turns) {
-						// A turn given its own four kinds keeps them.
-						if (overrides.has(turn.id)) continue
-						next = retargetSelection(next, turn, fields)
+						const fields = fieldsFor([], map, turn.id)
+						const next = on
+							? (fields.includes(field) ? fields : TURN_PRESETS.full.filter((f) => f === field || fields.includes(f)))
+							: fields.filter((f) => f !== field)
+						if (next.length === 0) map.delete(turn.id)
+						else map.set(turn.id, next)
+					}
+					return map
+				})
+				setSelected((current) => {
+					const next = new Set(current)
+					for (const turn of turns) {
+						for (const id of fieldIds(turn, field)) {
+							if (on) next.add(id)
+							else next.delete(id)
+						}
 					}
 					return next
 				})
-			}, [turns, overrides])
+			}, [turns])
 
-			const setDefaultField = React.useCallback((field, on) => {
-				const fields = defaultChoice.fields
-				const next = on
-					? (fields.includes(field) ? fields : TURN_PRESETS.full.filter((f) => f === field || fields.includes(f)))
-					: fields.filter((f) => f !== field)
-				setDefault(next)
-			}, [defaultChoice, setDefault])
-
-			// Turn view's ticking runs through the same `selected` set as the
-			// message view, so the two views can never disagree about what is
-			// going to be sent.
+			// One turn's field box: flip exactly that kind's rows in that turn and
+			// remember only this turn's chosen kinds; other turns stay untouched.
 			const setField = React.useCallback((turn, field, on) => {
-				const fields = fieldsFor(defaultChoice.fields, overrides, turn.id)
-				const next = on
-					? (fields.includes(field) ? fields : TURN_PRESETS.full.filter((f) => f === field || fields.includes(f)))
-					: fields.filter((f) => f !== field)
 				setOverrides((current) => {
 					const map = new Map(current)
-					// Equal to the default again? Then stop overriding it, so a later
-					// default change reaches this turn like any other.
-					if (sameFields(next, defaultChoice.fields)) map.delete(turn.id)
+					const fields = fieldsFor([], map, turn.id)
+					const next = on
+						? (fields.includes(field) ? fields : TURN_PRESETS.full.filter((f) => f === field || fields.includes(f)))
+						: fields.filter((f) => f !== field)
+					if (next.length === 0) map.delete(turn.id)
 					else map.set(turn.id, next)
 					return map
 				})
@@ -4080,7 +4022,7 @@ window.__ModuleLoader__.load({
 					}
 					return copy
 				})
-			}, [defaultChoice, overrides])
+			}, [])
 
 			const toggleTurn = React.useCallback((turn) => {
 				setExpanded((current) => {
@@ -4091,17 +4033,10 @@ window.__ModuleLoader__.load({
 				})
 			}, [])
 
-			// The turn-level tick, which sits beside the four field boxes rather
-			// than replacing them: "this whole turn" is one click, "which kinds of
-			// it" is the four. Ticking the whole turn therefore also marks every
-			// kind the turn actually carries as chosen, so the field boxes agree
-			// with a selection that plainly contains their rows.
-			//
-			// It marks only the kinds that are *in the fetched set*. Marking
-			// 详细内容 while 「高级」 is off would ask for the expensive row set as a
-			// side effect of one click, and the rows that arrived would not be the
-			// rows that were ticked — which is exactly how a whole-turn tick turned
-			// into a half-ticked turn.
+			// Whole-turn tick: when every row of the turn is already selected, clear
+			// them all; otherwise select the whole turn. It only affects this turn
+			// and never turns 「详细内容」 on as a side effect (detail rows are not in
+			// the fetched set unless the reader explicitly asks for them below).
 			const toggleTurnWhole = React.useCallback((turn) => {
 				const ids = turnIds(turn)
 				const all = ids.length > 0 && ids.every((id) => selected.has(id))
@@ -4118,15 +4053,13 @@ window.__ModuleLoader__.load({
 					: TURN_PRESETS.full.filter((field) => fieldIds(turn, field).length > 0)
 				setOverrides((current) => {
 					const map = new Map(current)
-					// Equal to the default again? Then stop overriding it, so a later
-					// change to the default reaches this turn like any other.
-					if (sameFields(carried, defaultChoice.fields)) map.delete(turn.id)
+					if (carried.length === 0) map.delete(turn.id)
 					else map.set(turn.id, carried)
 					return map
 				})
 				// A range measured from a turn that just moved is worse than none.
 				selRef.current = emptySelection()
-			}, [selected, defaultChoice])
+			}, [selected])
 
 			// The note travels with the quoted rows, so it is composed here rather
 			// than baked into the blockquote: a bare question needs no account of
@@ -4237,10 +4170,14 @@ window.__ModuleLoader__.load({
 			// The bulk actions all go through here so a range cannot outlive the
 			// selection it was measured against: 全选/清除/选末尾/换行集 all close it,
 			// and the next Shift-click opens a fresh one.
-			const replaceSelection = React.useCallback((ids) => {
+			const replaceSelection = React.useCallback((ids, resetOverrides = false) => {
 				const next = ids instanceof Set ? ids : new Set(ids)
 				selRef.current = emptySelection()
 				setSelected(next)
+				if (resetOverrides === true) {
+					setOverrides(new Map())
+					setExpanded(new Set())
+				}
 			}, [])
 
 			// 「选末尾 N」 is a block from the Nth-from-last row to the newest, and it
@@ -4676,6 +4613,7 @@ window.__ModuleLoader__.load({
 			}
 
 			const selectProvider = (id) => {
+				if (id !== providerId) replaceSelection(new Set(), null)
 				saveLastProvider(id)
 				setProviderId(id)
 				setProviderOpen(false)
@@ -5130,29 +5068,31 @@ window.__ModuleLoader__.load({
 					}),
 				])
 
-			// The turn view's default: the four boxes themselves, on the strip.
-			//
-			// There is no dropdown and no extra button — the control the reader
-			// already knows from a turn row is the control here, one level up. What
-			// it says applies to every turn nobody has edited, and changing it
-			// moves those turns' rows in the same click (see `setDefault`).
+			// The four kind boxes on the turn strip. Nothing is chosen on opening:
+			// all four start off, and pressing one applies that kind to the turns
+			// currently listed (a batch action, like 「全选」). They stay off after
+			// use unless the reader's turns still carry that kind, so this group
+			// never looks like a persistent "everything is selected" default.
 			const defaultFields = h('div', {
 				key: 'default',
 				className: 'dswc-defaultFields',
+				role: 'group',
 				title: t('picker.turnDefaultHint'),
 			}, TURN_FIELDS.map((field) => {
-				const on = defaultChoice.fields.includes(field)
+				const allIds = turns.flatMap((turn) => fieldIds(turn, field))
+				const on = allIds.length > 0 && allIds.every((id) => selected.has(id))
+				const some = !on && allIds.some((id) => selected.has(id))
 				return h('label', {
 					key: field,
 					className: 'dswc-field',
 					'data-field': field,
-					'data-state': on ? 'on' : 'off',
+					'data-state': on ? 'on' : (some ? 'mixed' : 'off'),
 					title: t('picker.field.' + field + 'Hint'),
 				}, [
 					h('span', {
 						key: 'box',
 						className: 'dswc-box',
-						'data-mixed': 'false',
+						'data-mixed': some ? 'true' : 'false',
 						'aria-hidden': 'true',
 					}),
 					h('span', { key: 'text' }, t('picker.field.' + field)),
