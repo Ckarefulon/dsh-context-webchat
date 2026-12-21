@@ -1282,6 +1282,12 @@ window.__ModuleLoader__.load({
 			const box = record.container
 			if (box === null || box === undefined) return
 			const style = box.style
+			// Active guests normally have their inline display:none cleared in
+			// attachGuest; clear it here as well so a show pass can never paint an
+			// empty white overlay over a hidden webview.
+			if (record.element !== null && record.element !== undefined && record.element.style.display === 'none') {
+				record.element.style.display = ''
+			}
 			// A zero-sized rectangle is a pane that has not been laid out yet;
 			// parking on it would show a sliver, so wait for the next pass.
 			if (!(rect.width > 0) || !(rect.height > 0)) return
@@ -1784,6 +1790,13 @@ window.__ModuleLoader__.load({
 			hideOverlay()
 			activeProvider = providerId ?? null
 			guest = providerId === null || providerId === undefined ? null : (guests.get(providerId) ?? null)
+			if (guest !== null) {
+				// New guests are born with inline display:none so they cannot flash
+				// before a lease is approved. Becoming the active guest must undo
+				// that inline style: the stylesheet paints webview as flex, while an
+				// inline none keeps the actual page hidden inside a white overlay.
+				guest.element.style.display = ''
+			}
 			if (guest !== null && ctx !== null && ctx !== undefined) {
 				if (guest.ctx !== ctx) {
 					// The guest was last driven by another context; its current page

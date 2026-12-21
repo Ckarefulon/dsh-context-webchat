@@ -591,6 +591,11 @@ test('the acquired webview is attached to the visible overlay container and move
     assert.equal(overlay.contains(el), true, 'the webview was never appended to the overlay: this is the blank white page')
     assert.equal(overlay.children.length, 1)
     assert.equal(el.getAttribute('src'), 'about:blank#' + el.leaseId)
+    // A new webview is born inline display:none so it cannot flash before its
+    // lease exists. Once it becomes the active guest that inline style must be
+    // cleared, or the white overlay container would show nothing inside.
+    assert.equal(el.style.display, '', 'the active guest stayed inline display:none inside the overlay (blank white page)')
+    assert.notEqual(el.style.display, 'none')
     // The picker is still open at this point in the harness (mock body rect is
     // zero), so showing is parked; once it is unhidden the element must remain
     // an attached child rather than being detached by a show/hide cycle.
