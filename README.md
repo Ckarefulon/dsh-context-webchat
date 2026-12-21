@@ -119,9 +119,15 @@ left in place; delete that directory to remove them too.
    The two groups fold; `↑`/`↓` reorder sites within a group. The choice is
    remembered, and each site has its own login.
 3. **Sign in** to that site. It is a normal browser login inside the panel.
-4. **Send one message** in the site's page. Most sites create a conversation
-   lazily, so that is the moment its URL exists — the plugin notices and binds
-   it to the current DSH Session. The toolbar dot turns green.
+4. **Fill a quote into the site once** with 「仅填入」 or 「填入并发送」, then
+   send it (press Enter in the page, or let 「填入并发送」 do it). Most sites
+   create a conversation lazily, so the URL appears on that first send — the
+   plugin settles it for two readings and binds it to the current DSH Session.
+   The toolbar dot turns green. Merely opening the site or letting it redirect
+   to an old unowned chat does not bind that chat; only an explicit action from
+   this Session (fill/send, or 「解除绑定」 for a new conversation) makes a
+   later unowned conversation adoptable. A conversation another Session owns
+   is refused and shown as foreign.
 5. **Quote context.** The list opens scrolled to the newest rows. The panel has
    two views, and a segmented switch in the top strip decides which one the list
    shows:
@@ -153,9 +159,10 @@ left in place; delete that directory to remove them too.
 The toolbar also has a site button (reopen the chooser), 「刷新」 (reload the
 page) and 「解除绑定」 (forget this Session's conversation on the current site).
 
-Switching to a different DSH Session moves the panel to *that* Session's
+Switching to a different DSH Session moves the shared guest to *that* Session's
 conversation on the active site; if the Session was used on another site before,
-that site is selected instead.
+that site is selected instead. Only the visible foreground body can drive the
+guest; hidden retained bodies stay quiet.
 
 ### Choosing how much of each turn to quote
 

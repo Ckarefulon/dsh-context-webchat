@@ -81,7 +81,7 @@ function createFakeWebview({ url = 'about:blank', guest = null } = {}) {
  * Boot jsdom + bundle + fake host.
  * @returns harness that can mount bodies for arbitrary sessions/providers.
  */
-async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions = { 's-a': 'glm-cn', 's-b': 'deepseek' }, guest = null, failBindingWrites = false } = {}) {
+async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions = { 's-a': 'glm-cn', 's-b': 'deepseek' }, guest = null, failBindingWrites = false, rows = [] } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://127.0.0.1/', pretendToBeVisual: true,
   })
@@ -152,7 +152,7 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
       calls.push({ url: u, method, body, saved: true })
       return jsonResponse({ ok: true, provider: body.provider, login: body.login, kept: false, storage: body.storage.length, cookie: body.cookie !== '' })
     }
-    return jsonResponse({ ok: true, messages: [] })
+    return jsonResponse({ ok: true, messages: rows, dropped: 0 })
   }
 
   // Fake shell bridge with per-partition guest elements, like Electron's webview.
@@ -472,25 +472,75 @@ test('a token-only site with an explicit is_guest JWT is shown as anonymous even
 })
 
 
-test('a conversation created by an already-bound Session is followed and re-binds it', { skip }, async () => {
+test('an unowned auto-redirect on the home page is not adopted until this Session acts', { skip }, async () => {
   const h = await boot({ snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } } })
   try {
     h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
     await h.render('s-a', { visible: true })
     const el = h.created[0]
     await h.act(async () => { el.emit('dom-ready') })
-    // First visit: home, then the first conversation this Session creates.
+    // The site starts at home and - before any Session action - redirects to its
+    // last, unowned chat. That conversation must not be claimed.
     await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
     await flush(h.act, 100)
-    el.loadURL('https://chatglm.cn/chat/group/first-created')
-    for (let i = 0; i < 3; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
-    assert.equal(h.stored['s-a']?.['glm-cn'], 'https://chatglm.cn/chat/group/first-created')
-    // Later, a new conversation created by the same Session replaces its own binding.
-    el.loadURL('https://chatglm.cn/chat/group/second-created')
-    for (let i = 0; i < 3; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
-    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/second-created')
-    // And an unowned conversation merely visited (not created) is not adopted:
-    // only the explicit new-conversation action allows that.
+    el.loadURL('https://chatglm.cn/chat/group/old-auto-redirect')
+    for (let i = 0; i < 5; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
+    assert.equal(h.stored['s-a']?.['glm-cn'], undefined, 'an automatic redirect to an old chat was adopted')
+    // The UI still offers a binding-free page, not a fake green "bound".
+    assert.notEqual(h.mounts['s-a'].node.querySelector('.dswc-status')?.getAttribute('data-state'), 'bound')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+test('after this Session acts (fills the composer), the new conversation becomes its binding and later ones replace it', { skip }, async () => {
+  const row = { id: '1:0', seq: 1, role: 'user', kind: 'user', text: 'quote me', turn: 1 }
+  const h = await boot({
+    rows: [row],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    // The site lands on its root; no conversation yet.
+    await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+    await flush(h.act, 100)
+    // The composer scripts return objects (as Electron executeJavaScript does);
+    // the state probe returns JSON text.
+    el.executeJavaScript = async (script) => {
+      if (script.includes('isGuest')) return JSON.stringify({ storage: [['k', 'v']], cookie: 'sid=1', isGuest: false })
+      if (script.includes('composerFound') || script.includes('insertText')) return { ok: true, length: 0 }
+      return { ok: true, length: 0 }
+    }
+    el.insertText = async (text) => { el.insertCalls.push(text) }
+    el.sendInputEvent = () => {}
+    el.selectAll = () => {}
+    el.delete = () => {}
+    // Fill only: the human will press Enter in the site.
+    const rowEl = h.mounts['s-a'].node.querySelector('.dswc-row')
+    assert.ok(rowEl !== null, 'picker drew no row')
+    await h.act(async () => { rowEl.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    await flush(h.act, 60)
+    assert.ok(h.mounts['s-a'].node.querySelector('.dswc-actions') !== null, 'actions missing: ' + h.mounts['s-a'].node.textContent.slice(0, 150))
+    const fill = [...h.mounts['s-a'].node.querySelectorAll('.dswc-actions button')].find((b) => b.textContent.trim() === 'action.fillOnly')
+    assert.ok(fill !== undefined && fill.disabled === false, 'fill-only button unavailable: ' + (fill && fill.textContent + ' disabled=' + fill.disabled))
+    await h.act(async () => { fill.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    // push waits 120 + clear (32) + 60 + etc.; wait generously.
+    await flush(h.act, 400)
+    assert.equal(el.insertCalls.length, 1, 'fill did not reach the guest composer')
+    assert.ok(el.insertCalls[0].includes('quote me'))
+    // The site now creates a new conversation from that send.
+    el.loadURL('https://chatglm.cn/chat/group/created-by-fill')
+    for (let i = 0; i < 6; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
+    assert.equal(h.stored['s-a']?.['glm-cn'], 'https://chatglm.cn/chat/group/created-by-fill')
+    // A second conversation from this same Session replaces its own binding.
+    el.loadURL('https://chatglm.cn/chat/group/second-window')
+    for (let i = 0; i < 6; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/second-window')
   } finally {
     await h.finish()
     h.window.localStorage.clear()
