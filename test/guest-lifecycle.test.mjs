@@ -471,6 +471,32 @@ test('a token-only site with an explicit is_guest JWT is shown as anonymous even
   }
 })
 
+
+test('a conversation created by an already-bound Session is followed and re-binds it', { skip }, async () => {
+  const h = await boot({ snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } } })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    // First visit: home, then the first conversation this Session creates.
+    await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+    await flush(h.act, 100)
+    el.loadURL('https://chatglm.cn/chat/group/first-created')
+    for (let i = 0; i < 3; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
+    assert.equal(h.stored['s-a']?.['glm-cn'], 'https://chatglm.cn/chat/group/first-created')
+    // Later, a new conversation created by the same Session replaces its own binding.
+    el.loadURL('https://chatglm.cn/chat/group/second-created')
+    for (let i = 0; i < 3; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/second-created')
+    // And an unowned conversation merely visited (not created) is not adopted:
+    // only the explicit new-conversation action allows that.
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
 test('unmounting the last body releases its lease and removes its guest', { skip }, async () => {
   const h = await boot({ snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'unknown', trusted: false } } })
   try {

@@ -732,6 +732,8 @@ window.__ModuleLoader__.load({
 				openingPending: false,
 				/** Ref seen at takeover, if it was a conversation URL. */
 				openingRef: undefined,
+				/** How many settled readings each candidate conversation has had in this epoch. */
+				openingSeen: new Map(),
 			}
 		}
 
@@ -1557,7 +1559,11 @@ window.__ModuleLoader__.load({
 				})
 				const payload = await response.json()
 				if (payload?.kept === true) {
-					record.ignoredGuestSnapshot = payload.login !== 'account'
+					// The host kept an existing account snapshot because this page
+					// looked anonymous/unverified. Report that as protected, not as
+					// a fresh login, and keep the account login kind.
+					record.ignoredGuestSnapshot = true
+					if (typeof payload.login === 'string') record.login = payload.login
 					if (record.ctx !== null) notifySoon()
 				} else if (payload?.ok === true && typeof payload.login === 'string') {
 					record.login = payload.login
@@ -2022,7 +2028,7 @@ window.__ModuleLoader__.load({
 			activeOrder.push(ctx)
 			const wanted = ctx.providerId
 			if (wanted !== null && guests.has(wanted)) {
-				attachGuest(wanted)
+				attachGuest(wanted, ctx)
 			} else {
 				attachGuest(null)
 				if (wanted !== null && ctx.failure === '' && hasBridge()) void ensureGuest(wanted, ctx)
@@ -2055,6 +2061,17 @@ window.__ModuleLoader__.load({
 			}
 			const index = activeOrder.indexOf(ctx)
 			if (index >= 0) activeOrder.splice(index, 1)
+			// Side-by-side panes: when the foreground one hides or unmounts, hand
+			// the guest to the most recently foreground *visible* body, if any.
+			if (activeContext === null) {
+				for (let i = activeOrder.length - 1; i >= 0; i -= 1) {
+					const next = activeOrder[i]
+					if (next.disposed !== true && next.wantedVisible === true && next.active !== true) {
+						claimForeground(next)
+						return
+					}
+				}
+			}
 			notifySoon({ ownership: true })
 		}
 
@@ -2094,13 +2111,14 @@ window.__ModuleLoader__.load({
 				ctx.openingPending = true
 				ctx.needsOpeningGuard = true
 				ctx.blockedRefs = new Map()
+				ctx.openingSeen = new Map()
 				ctx.binding = { state: 'loading', providerId: null, conversationId: null }
 				ctx.failure = ''
 			}
 			if (ctx.wantedVisible && ctx.active === true) {
 				// The attached guest follows the provider selection immediately; a
 				// hidden body only records the choice until it next becomes visible.
-				if (providerId !== null && guests.has(providerId)) attachGuest(providerId)
+				if (providerId !== null && guests.has(providerId)) attachGuest(providerId, ctx)
 				else if (providerId === null) attachGuest(null)
 			}
 		}
@@ -2204,8 +2222,13 @@ window.__ModuleLoader__.load({
 				const ref = conversationRefOf(provider, current)
 				if (ref === undefined) {
 					ctx.expecting = null
-					ctx.openingRef = undefined
-					ctx.openingPending = false
+					if (current !== '' && !current.startsWith('about:blank') && onProviderOrigin(record.element, provider)) {
+						// A real provider page with no conversation in its URL is the
+						// home/new-chat state: from here a conversation this Session
+						// creates is its own.
+						ctx.openingRef = undefined
+						ctx.openingPending = false
+					}
 					return
 				}
 				// An unowned page that was already open before this session took
@@ -2268,7 +2291,7 @@ window.__ModuleLoader__.load({
 			if (!isOwner(ctx)) return { ok: 'stale' }
 			if (found === null) {
 				// Could not ask who owns it: do not claim blindly. The next poll retries.
-				ctx.binding = { state: 'unbound', providerId, conversationId: null }
+				if (ctx.boundRef === null) ctx.binding = { state: 'unbound', providerId, conversationId: null }
 				return { ok: 'error' }
 			}
 			const owner = found.owner === null ? null : canonicalSessionId(found.owner)
@@ -2320,7 +2343,13 @@ window.__ModuleLoader__.load({
 			}
 			const ref = conversationRefOf(provider, url)
 			if (ref === undefined) {
-				ctx.openingRef = undefined
+				// Settled on a real page with no conversation (the provider's home or
+				// new-chat screen): any conversation that appears from here on was
+				// created (or opened) after this Session took over.
+				if (onProviderOrigin(record.element, provider)) {
+					ctx.openingPending = false
+					ctx.openingRef = undefined
+				}
 				ctx.lastSeenUrl = url
 				return
 			}
@@ -2338,28 +2367,48 @@ window.__ModuleLoader__.load({
 				if (ctx.observing === ref) return
 				ctx.observing = ref
 				void (async () => {
-					const found = await lookupOwner(provider.id, ref)
-					if (!isOwner(ctx) || ctx.lastSeenUrl !== url || ctx.binding.conversationId !== ctx.boundRef) return
-					if (found !== null && found.owner !== null && canonicalSessionId(found.owner) === ctx.sessionId) {
-						ctx.boundRef = ref
-						ctx.binding = { state: 'bound', providerId: provider.id, conversationId: ref }
+					try {
+						const result = await adoptIfUnowned(ctx, provider.id, ref)
+						if (!isOwner(ctx) || ctx.observing !== ref) return
+						if (result.ok === 'written' || result.ok === 'unchanged') {
+							ctx.boundRef = result.conversationRef ?? ref
+							ctx.binding = { state: 'bound', providerId: provider.id, conversationId: ctx.boundRef }
+						} else if (result.ok === 'conflict') {
+							ctx.blockedRefs.set(ref, { owner: result.owner ?? null, conflict: true, opening: false })
+							// The page went to someone else's conversation: return to the
+							// one this Session already owns instead of interacting there.
+							if (ctx.boundRef !== null) navigate(conversationUrl(provider, ctx.boundRef), ctx)
+						}
 						notifySoon({ ownership: false })
+					} finally {
+						ctx.observing = null
 					}
 				})()
 				return
 			}
 			if (ctx.binding.state !== 'unbound' && ctx.binding.state !== 'foreign') return
 			if (ctx.observing === ref) return
-			if (ctx.openingPending === true || ctx.openingRef === ref) {
-				// The first conversation read after taking the guest over came with
-				// it, not from this Session's own send. Remember it as off-limits
-				// and wait for the Session's real first message to create a new one.
-				ctx.blockedRefs.set(ref, { owner: null, conflict: false, opening: false })
+			if (ctx.openingRef === ref) {
+				// This is the very conversation read at takeover: it is not evidence
+				// that the Session created it (the guest may have restored it).
 				ctx.openingRef = undefined
-				if (safeUrl(record.element) === url) ctx.openingPending = false
+				ctx.openingPending = true
 				return
 			}
-			ctx.openingPending = false
+			if (ctx.openingPending === true) {
+				// The first page after takeover was not a conversation (home/new
+				// chat), so a conversation that appears later came from this Session.
+				ctx.openingPending = false
+			}
+			const seenBefore = ctx.openingSeen?.get(ref) ?? 0
+			if (seenBefore < 1) {
+				// The first settled reading of a conversation is the site's own
+				// redirect after creation or restore; adoption starts on the next
+				// reading so a URL restored mid-flight is never claimed.
+				if (ctx.openingSeen === undefined) ctx.openingSeen = new Map()
+				ctx.openingSeen.set(ref, seenBefore + 1)
+				return
+			}
 			const blocked = ctx.blockedRefs.get(ref)
 			if (blocked !== undefined) return
 			ctx.observing = ref
@@ -2410,6 +2459,8 @@ window.__ModuleLoader__.load({
 				ctx.observing = null
 				ctx.openingRef = undefined
 				ctx.blockedRefs = new Map()
+				ctx.openingSeen = new Map()
+				ctx.openingPending = false
 				ctx.binding = { state: 'unbound', providerId, conversationId: null }
 				if (guest !== null && guest.providerId === providerId) navigate(provider.url, ctx)
 				notifySoon({ ownership: false })
