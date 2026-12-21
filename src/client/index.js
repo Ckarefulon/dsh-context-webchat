@@ -3928,24 +3928,11 @@ window.__ModuleLoader__.load({
 				})
 			}, [messages])
 
-			// The default is a real starting selection, and rows that arrive after
-			// a kind was asked for are ticked on arrival.
-			//
-			// 详细内容 is the case that matters: ticking it swaps the whole row set,
-			// and those rows only exist after the fetch that the tick triggers. The
-			// box on the strip is drawn from the choice, so without this it would
-			// say "ticked" while the quote stayed empty.
-			//
-			// It only ever *adds*, and only once per row set: rows the reader
-			// unticked by hand stay unticked, and leaving the view and coming back
-			// does not resurrect them. The turns are rebuilt from `messages` rather
-			// than read from the `turns` state, because state set by the effect above
-			// is not visible to this one in the same commit.
 			// No effect ticks rows on entering the turn view, on a new fetch or when a
-			// default changes: opening 「轮次」 always starts with an empty selection,
-			// and only explicit clicks by the reader (a field box, a whole-turn tick,
-			// or a range) add anything. Detail rows, when requested, arrive unticked
-			// like every other row.
+			// field is chosen: opening 「轮次」 always starts with an empty selection.
+			// Only explicit clicks by the reader (a field box, a whole-turn tick,
+			// 「全选」 or a range) add rows. Detail rows fetched after ticking
+			// 「详细内容」 are ticked for that explicit request and no other turn.
 
 			// What a field's rows are selected as right now: none / some / all. The
 			// checkbox is NOT derived from a saved preference; it reads the real
