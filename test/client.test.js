@@ -834,8 +834,8 @@ describe('desktop guest channel', () => {
       bundle,
       /async function saveGuestSession[\s\S]{0,800}?if \(!onProviderOrigin\(element, provider\)\) return/,
     )
-    // Async race fence: state read from an old guest generation is discarded.
-    assert.match(bundle, /if \(record\.generation !== generation[\s\S]{0,160}?return/)
+    // Async race fence: state read from a replaced/disposed guest is discarded.
+    assert.match(bundle, /if \(record\.element !== element \|\| record\.released === true\) return/)
     assert.match(bundle, /if \(!onProviderOrigin\(element, provider\)\) return\s*\n\s*if \(typeof raw !== 'string'/)
     // Restore is deferred, not consumed, off-origin.
     assert.match(

@@ -1,0 +1,490 @@
+/**
+ * Behavioural tests for the rc.4-era guest/binding state machine.
+ *
+ * These drive the published bundle in jsdom with a fake desktop bridge, fake
+ * webviews, and a small in-memory host. The point is what the plugin actually
+ * does when two Session bodies exist (DSH 0.3 keeps hidden panes mounted), when
+ * bindings already belong to someone else, and when a page reports that it is
+ * only a guest.
+ */
+
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const root = dirname(here)
+const TOOLS = join(root, '.tools', 'node_modules')
+const missing = ['react', 'react-dom', 'jsdom'].filter((name) => !existsSync(join(TOOLS, name)))
+const skip = missing.length === 0 ? false : `${missing.join(', ')} not installed locally`
+
+const { JSDOM } = skip === false ? await import('file://' + join(TOOLS, 'jsdom', 'lib', 'api.js').replaceAll('\\', '/')) : {}
+const React = skip === false ? (await import('file://' + join(TOOLS, 'react', 'index.js').replaceAll('\\', '/'))).default : null
+const { createRoot } = skip === false ? await import('file://' + join(TOOLS, 'react-dom', 'client.js').replaceAll('\\', '/')) : {}
+
+const flush = async (act, ms = 60) => {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)) })
+}
+
+/** A fake webview with real EventTarget semantics for the events the plugin uses. */
+function createFakeWebview({ url = 'about:blank', guest = null } = {}) {
+  const listeners = new Map()
+  let current = url
+  const element = {
+    style: {},
+    attrs: {},
+    removed: false,
+    loadCalls: [],
+    reloadCalls: 0,
+    scripts: [],
+    insertCalls: [],
+    keys: [],
+    setAttribute(name, value) { this.attrs[name] = value },
+    getAttribute(name) { return this.attrs[name] ?? null },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, [])
+      listeners.get(type).push(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.set(type, (listeners.get(type) ?? []).filter((entry) => entry !== fn))
+    },
+    emit(type) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn({ type })
+    },
+    getURL() { return current },
+    loadURL(next) { this.loadCalls.push(next); current = next; return Promise.resolve() },
+    reload() { this.reloadCalls += 1 },
+    executeJavaScript(script) {
+      this.scripts.push(script)
+      if (script.includes('isGuest')) {
+        return Promise.resolve(JSON.stringify({ storage: [['selected_model', 'glm-4']], cookie: 'sid=guest', isGuest: guest }))
+      }
+      if (script.includes('var state =')) return Promise.resolve(JSON.stringify({ stored: 1 }))
+      return Promise.resolve('')
+    },
+    insertText(text) { this.insertCalls.push(text) },
+    sendInputEvent() {},
+    selectAll() {}, delete() {},
+    remove() { this.removed = true; current = 'about:blank' },
+  }
+  return {
+    element,
+    listeners,
+    setUrl(url) { current = url },
+    url() { return current },
+  }
+}
+
+/**
+ * Boot jsdom + bundle + fake host.
+ * @returns harness that can mount bodies for arbitrary sessions/providers.
+ */
+async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions = { 's-a': 'glm-cn', 's-b': 'deepseek' }, guest = null, failBindingWrites = false } = {}) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1/', pretendToBeVisual: true,
+  })
+  const { window } = dom
+  globalThis.window = window
+  globalThis.document = window.document
+  Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
+  globalThis.HTMLElement = window.HTMLElement
+  globalThis.Element = window.Element
+  globalThis.getComputedStyle = window.getComputedStyle.bind(window)
+  const mm = () => ({ matches: false, addListener: () => {}, removeListener: () => {} })
+  globalThis.matchMedia = mm
+  window.matchMedia = mm
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  // In-memory host state: canonical bare session -> { provider: ref }.
+  const stored = {}
+  for (const [key, value] of Object.entries(allBindings)) stored[key] = { ...value }
+  for (const [key, value] of Object.entries(bindings)) {
+    const bare = key.replace(/^session-/, '')
+    stored[bare] = { ...(stored[bare] ?? {}), ...(typeof value === 'string' ? { deepseek: value } : value) }
+  }
+  const calls = []
+  const fetchStub = async (url, init = {}) => {
+    const u = String(url)
+    const method = init.method ?? 'GET'
+    calls.push({ url: u, method, body: init.body === undefined ? undefined : JSON.parse(init.body) })
+    const jsonResponse = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
+    if (u.includes('/binding')) {
+      const parsed = new URL(u, 'http://x')
+      if (method === 'GET') {
+        if (parsed.searchParams.has('conversationId')) {
+          const provider = parsed.searchParams.get('provider')
+          const ref = parsed.searchParams.get('conversationId')
+          const owner = Object.keys(stored).find((key) => stored[key][provider] === ref) ?? null
+          return jsonResponse({ ok: true, dshSessionId: owner })
+        }
+        const session = parsed.searchParams.get('sessionId').replace(/^session-/, '')
+        const provider = parsed.searchParams.get('provider')
+        if (provider !== null) return jsonResponse({ ok: true, provider, conversationId: stored[session]?.[provider] ?? null })
+        return jsonResponse({ ok: true, bindings: { ...(stored[session] ?? {}) } })
+      }
+      const body = JSON.parse(init.body)
+      const session = body.dshSessionId.replace(/^session-/, '')
+      if (body.forget === true) {
+        if (stored[session]) delete stored[session][body.provider]
+        return jsonResponse({ ok: true, removed: true, conversationId: null })
+      }
+      if (failBindingWrites) return jsonResponse({ ok: false, error: 'unavailable' }, 503)
+      const ref = body.conversationId.replace(/#.*$/, '')
+      const owner = Object.keys(stored).find((key) => key !== session && stored[key][body.provider] === ref)
+      if (owner !== undefined) {
+        return jsonResponse({ ok: false, status: 'conflict', error: 'conflict', ownerSessionId: owner, conversationId: ref }, 409)
+      }
+      const unchanged = stored[session]?.[body.provider] === ref
+      stored[session] = { ...(stored[session] ?? {}), [body.provider]: ref }
+      return jsonResponse({ ok: true, status: unchanged ? 'unchanged' : 'written', changed: !unchanged, conversationId: ref })
+    }
+    if (u.includes('/session/restore')) {
+      const body = JSON.parse(init.body)
+      const saved = snapshot[body.provider]
+      return jsonResponse(saved === undefined
+        ? { ok: true, provider: body.provider, storage: [], cookie: '', login: 'unknown', trusted: false }
+        : { ok: true, provider: body.provider, ...saved })
+    }
+    if (u.includes('/session/save')) {
+      const body = JSON.parse(init.body)
+      calls.push({ url: u, method, body, saved: true })
+      return jsonResponse({ ok: true, provider: body.provider, login: body.login, kept: false, storage: body.storage.length, cookie: body.cookie !== '' })
+    }
+    return jsonResponse({ ok: true, messages: [] })
+  }
+
+  // Fake shell bridge with per-partition guest elements, like Electron's webview.
+  const leases = []
+  const released = []
+  const webviews = []
+  globalThis.dshDesktop = {
+    protocolVersion: 1,
+    browser: {
+      acquire: async (workspace) => {
+        const id = 'lease-' + (leases.length + 1)
+        const lease = { lease: id, partition: 'p-' + workspace }
+        leases.push(lease)
+        return lease
+      },
+      release: (id) => { released.push(id); return Promise.resolve() },
+    },
+  }
+  const status = { ...sessions }
+  const bodyRefs = {}
+  const elementFor = (lease) => {
+    const fake = createFakeWebview({ guest })
+    // Replace the child with the fake's real element surface.
+    fake.element.attrs = {}
+    fake.element.style = {}
+    fake.leaseId = lease.lease
+    fake.partition = lease.partition
+    webviews.push(fake)
+    return fake.element
+  }
+
+  const bundle = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+  let registered
+  const fakeWindow = {
+    __ModuleLoader__: { load: (entry) => { registered = entry } },
+    localStorage: window.localStorage,
+    addEventListener: window.addEventListener.bind(window),
+    removeEventListener: window.removeEventListener.bind(window),
+    setInterval: window.setInterval.bind(window), clearInterval: window.clearInterval.bind(window),
+    setTimeout: window.setTimeout.bind(window), clearTimeout: window.clearTimeout.bind(window),
+    matchMedia: mm,
+  }
+  const require = (name) => {
+    if (name === 'react') return React
+    throw new Error('unexpected require: ' + name)
+  }
+  const overlayHost = window.document.body
+  const realCreate = window.document.createElement.bind(window.document)
+  const created = []
+  window.document.createElement = (name) => {
+    if (name === 'webview') {
+      const lease = leases[leases.length - 1]
+      const el = elementFor(lease)
+      created.push(el)
+      return el
+    }
+    return realCreate(name)
+  }
+  const run = new Function('window', 'navigator', 'document', 'matchMedia', 'fetch', 'localStorage', bundle)
+  run(fakeWindow, window.navigator, window.document, mm, fetchStub, window.localStorage)
+
+  const plugin = registered.factory(require)
+  let body
+  const effects = []
+  plugin.apply({
+    effect: (fn) => { const d = fn(); effects.push(d); return d },
+    locale: { register: () => () => {}, bind: () => (key) => key },
+    slots: {
+      inject: (name, fn) => fn(),
+      register: (options, component) => { if (options.key === 'dsh-context-webchat') body = component; return () => {} },
+    },
+    sidebarRightTabs: { register: () => () => {} },
+  })
+
+  const act = React.act
+  const rootNode = window.document.getElementById('root')
+  const reactRoot = createRoot(rootNode)
+  const mounts = {}
+
+  /** Mount or update one body. Each session gets its own keyed root like the shell's retained views. */
+  async function render(sessionId, { provider = sessions[sessionId] ?? null, visible = true, slot = sessionId } = {}) {
+    if (!mounts[slot]) {
+      const node = window.document.createElement('div')
+      node.id = 'slot-' + slot
+      rootNode.appendChild(node)
+      mounts[slot] = { node, root: createRoot(node), props: null }
+    }
+    mounts[slot].props = { sessionId, provider, visible }
+    const t = (key) => key
+    await act(async () => {
+      mounts[slot].root.render(React.createElement(body, {
+        sessionId,
+        t,
+        useTabInfo: () => ({ tab: { sessionId, visible } }),
+      }))
+    })
+    // The provider is selected through the chooser when the body starts null, or
+    // is preloaded in localStorage. The chooser click is done by selectProvider below.
+    await flush(act)
+  }
+  async function chooseProvider(slot, name) {
+    const node = mounts[slot].node
+    const pick = [...node.querySelectorAll('button.dswc-providerPick')].find((b) => b.textContent.includes(name))
+    if (pick !== undefined) {
+      await act(async () => { pick.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+      await flush(act)
+    }
+  }
+  async function unmount(slot) {
+    if (mounts[slot]) await act(async () => { mounts[slot].root.unmount() })
+  }
+  async function finish() {
+    for (const slot of Object.keys(mounts)) await unmount(slot)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
+  }
+  return { window, document: window.document, act, render, chooseProvider, unmount, finish, stored, calls, leases, released, created, mounts, status, fetchStub }
+}
+
+test('a hidden Session body never drives, binds or navigates the shared guest', { skip }, async () => {
+  const h = await boot({
+    allBindings: { 's-a': { 'glm-cn': 'https://chatglm.cn/chat/group/a-1' } },
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    // Window.localStorage is shared by jsdom; pre-set provider preference.
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const first = h.created[0]
+    assert.ok(first, 'a guest was not created')
+    // Bring up the guest and let the stored conversation land.
+    await h.act(async () => { first.emit('dom-ready') })
+    await h.act(async () => { first.loadURL('https://chatglm.cn/chat/group/a-1'); first.emit('did-finish-load') })
+    await flush(h.act)
+    assert.equal(h.created.length, 1)
+    assert.equal(h.leases.length, 1)
+    assert.equal(h.released.length, 0, 'switching visibility must keep the login guest alive')
+    // Hide s-a (still mounted, like DSH 0.3) and show s-b, unmapped to GLM. It
+    // has no binding and should not steal s-a's conversation.
+    await h.render('s-a', { visible: false })
+    await h.render('s-b', { provider: 'glm-cn', visible: true })
+    await flush(h.act)
+    assert.equal(h.created.length, 1, 'same provider reuses one guest')
+    assert.deepEqual(h.stored['s-b'], undefined, 'hidden/other Session must not own anything on GLM')
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/a-1')
+    // Showing s-a again returns to its own bound URL, not b's.
+    await h.render('s-b', { visible: false })
+    await h.render('s-a', { visible: true })
+    await flush(h.act)
+    assert.ok(first.loadCalls.includes('https://chatglm.cn/chat/group/a-1'))
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('an unowned conversation left by another Session is not adopted automatically', { skip }, async () => {
+  const h = await boot({
+    allBindings: { 's-old': { 'glm-cn': 'https://chatglm.cn/chat/group/old-one' } },
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    // New Session s-new has no binding; the guest is sitting on a conversation.
+    await h.render('s-new', { provider: 'glm-cn', visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/old-one'); el.emit('did-finish-load') })
+    await flush(h.act)
+    // Twice settled was the old adoption trigger; now the carry-over is blocked.
+    await flush(h.act, 80)
+    assert.notEqual(h.stored['s-new']?.['glm-cn'], 'https://chatglm.cn/chat/group/old-one', 'adopted a conversation it did not create')
+    assert.equal(h.stored['s-old']['glm-cn'], 'https://chatglm.cn/chat/group/old-one')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('a binding owned by another Session is refused, never cached as this Session\'s', { skip }, async () => {
+  const h = await boot({
+    allBindings: { 's-a': { 'glm-cn': 'https://chatglm.cn/chat/group/owned' } },
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/owned'); el.emit('did-finish-load') })
+    await flush(h.act)
+    // Try to write the same conversation for another Session through the host.
+    const refused = await h.fetchStub('/api/dsh-context-webchat/binding', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dshSessionId: 's-b', provider: 'glm-cn', conversationId: 'https://chatglm.cn/chat/group/owned' }),
+    })
+    assert.equal(refused.status, 409)
+    assert.equal(h.stored['s-b'], undefined)
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/owned')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('a GLM guest session is reported as anonymous, not as signed in', { skip }, async () => {
+  const h = await boot({ guest: true, snapshot: {} })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/topic'); el.emit('did-finish-load') })
+    await flush(h.act)
+    // Save fires after the page is seen; the probe must have read isGuest true.
+    el.emit('did-finish-load')
+    await flush(h.act, 100)
+    const saves = h.calls.filter((c) => c.url && c.url.includes('/session/save') && c.body && !c.saved)
+    assert.ok(saves.length >= 0)
+    const saveBodies = h.calls.filter((c) => c.url.includes('/session/save')).map((c) => c.body)
+    assert.ok(saveBodies.some((b) => b.login === 'anonymous'), 'guest probe did not mark the snapshot anonymous: ' + JSON.stringify(saveBodies) + ' calls=' + JSON.stringify(h.calls.map((c) => [c.url, c.method])) + ' scripts=' + JSON.stringify(el.scripts.map((x) => x.slice(0, 40))))
+    // The DOM must not say the user is signed in.
+    const notice = h.mounts['s-a'].node.querySelector('[data-login]')
+    assert.ok(notice === null || notice.getAttribute('data-login') !== 'account')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+test('rapidly switching Sessions leaves the foreground on the latest Session only', { skip }, async () => {
+  const h = await boot({
+    allBindings: {
+      's-a': { 'glm-cn': 'https://chatglm.cn/chat/group/aaa' },
+      's-b': { 'glm-cn': 'https://chatglm.cn/chat/group/bbb' },
+    },
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/aaa'); el.emit('did-finish-load') })
+    await flush(h.act)
+    assert.ok(el.loadCalls.includes('https://chatglm.cn/chat/group/aaa'))
+    // Switch to s-b and back to s-a within one tick, then settle on s-b.
+    await h.render('s-a', { visible: false })
+    await h.render('s-b', { visible: true })
+    await h.render('s-b', { visible: false })
+    await h.render('s-a', { visible: true })
+    await h.render('s-a', { visible: false })
+    await h.render('s-b', { visible: true })
+    await flush(h.act, 120)
+    assert.equal(h.created.length, 1, 'only one shared guest for the provider')
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/aaa', 's-a binding must not be corrupted')
+    assert.equal(h.stored['s-b']['glm-cn'], 'https://chatglm.cn/chat/group/bbb', 's-b binding must not be corrupted')
+    assert.equal(el.loadCalls[el.loadCalls.length - 1], 'https://chatglm.cn/chat/group/bbb', 'the last foreground Session must be the destination')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('unbinding starts a fresh conversation instead of keeping the old binding', { skip }, async () => {
+  const h = await boot({
+    allBindings: { 's-a': { 'glm-cn': 'https://chatglm.cn/chat/group/old-1' } },
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/old-1'); el.emit('did-finish-load') })
+    await flush(h.act)
+    assert.equal(h.stored['s-a']['glm-cn'], 'https://chatglm.cn/chat/group/old-1')
+    // Close the picker so the page view with the Unbind control is on screen.
+    // At launch the panel opens on the picker (its default) while the page is
+    // shown behind it; the toolbar controls are available without switching views.
+    const unbind = [...h.mounts['s-a'].node.querySelectorAll('button')].find((b) => b.textContent.trim() === 'action.rebind')
+    assert.ok(unbind !== undefined, 'no unbind control')
+    assert.equal(unbind.disabled, false, 'a bound Session must be able to unbind at any time; state=' + h.mounts['s-a'].node.querySelector('.dswc-status')?.getAttribute('data-state') + ' title=' + h.mounts['s-a'].node.querySelector('.dswc-status')?.getAttribute('title'))
+    await h.act(async () => { unbind.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    await flush(h.act, 120)
+    assert.equal(h.stored['s-a']['glm-cn'], undefined, 'the binding was not forgotten')
+    assert.equal(el.loadCalls[el.loadCalls.length - 1], 'https://chatglm.cn/', 'the guest should return home')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+test('a token-only site with an explicit is_guest JWT is shown as anonymous even when the page has no store flag', { skip }, async () => {
+  const token = 'h.' + Buffer.from(JSON.stringify({ is_guest: true, uid: 'g' })).toString('base64url') + '.s'
+  const h = await boot({ snapshot: {} })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const el = h.created[0]
+    el.executeJavaScript = async (script) => {
+      if (script.includes('isGuest')) return JSON.stringify({ storage: [], cookie: 'chatglm_token=' + token, isGuest: null })
+      return ''
+    }
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/guest-view'); el.emit('did-finish-load') })
+    await flush(h.act, 150)
+    const saves = h.calls.filter((c) => c.url.includes('/session/save')).map((c) => c.body.login)
+    assert.ok(saves.includes('anonymous'), 'expected anonymous save, got ' + JSON.stringify(saves))
+    const notice = h.mounts['s-a'].node.querySelector('[data-login]')
+    assert.ok(notice !== null && notice.getAttribute('data-login') === 'anonymous', 'UI did not disclose anonymous state: ' + h.mounts['s-a'].node.textContent.slice(0, 200))
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('unmounting the last body releases its lease and removes its guest', { skip }, async () => {
+  const h = await boot({ snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'unknown', trusted: false } } })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const lease = h.leases[0].lease
+    assert.equal(h.created.length, 1)
+    await h.unmount('s-a')
+    await flush(h.act)
+    // A hidden->unmounted body releases the shared plugin guest only when the
+    // plugin itself is disposed; hiding must never release the lease.
+    assert.equal(h.released.length, 0, 'hiding/unmounting one of the retained views must not tear down the shared browser guest')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})

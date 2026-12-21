@@ -11,7 +11,9 @@ import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  answersText,
   canonicalSessionId,
+  classifyGuestState,
   contentText,
   deleteBinding,
   describeToolCall,
@@ -26,6 +28,7 @@ import {
   readBinding,
   readBindings,
   readBindingsOf,
+  recordBinding,
   safeProviderId,
   saveGuestSession,
   sessionFile,
@@ -395,6 +398,110 @@ describe('bindings', () => {
   })
 })
 
+
+describe('DSH 0.3 record shapes', () => {
+  it('does not emit a tool call from both the assistant block and its standalone event', () => {
+    const events = [
+      { seq: 1, type: 'assistant/message', data: { message: { content: [
+        { type: 'reasoning', text: 'thinking' },
+        { type: 'text', text: 'I will read.' },
+        { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"path":"a"}' },
+      ] } } },
+      { seq: 2, type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: '{"path":"a"}' } },
+      { seq: 3, type: 'tool/result', data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'A' }] } } },
+    ]
+    const rows = extractMessages(events, { advanced: true })
+    assert.equal(rows.filter((row) => row.kind === 'tool-call').length, 1)
+    assert.equal(rows.filter((row) => row.kind === 'tool-result').length, 1)
+    assert.equal(rows.find((row) => row.kind === 'tool-call').seq, 2, 'the standalone tool/call is canonical')
+  })
+
+  it('still emits a tool call from older logs that have only the assistant block', () => {
+    const rows = extractMessages([
+      { seq: 1, type: 'assistant/message', data: { message: { content: [
+        { type: 'tool-call', id: 'old-1', name: 'read', arguments: '{}' },
+      ] } } },
+    ], { advanced: true })
+    assert.equal(rows.filter((row) => row.kind === 'tool-call').length, 1)
+  })
+
+  it('marks the current-shape question answer from tool/result as the human answer', () => {
+    const args = JSON.stringify({ questions: [
+      { id: 'a', header: 'Layout', question: 'Which?' },
+      { id: 'b', question: 'Anything else?' },
+    ] })
+    const events = [
+      { seq: 1, type: 'tool/call', data: { callId: 'q1', name: 'ask_user_question', arguments: args } },
+      { seq: 2, type: 'tool/result', data: { message: { toolCallId: 'q1', isError: false, content: [{ type: 'text', text: JSON.stringify({ answers: [
+        { id: 'a', selected: ['Sidebar'], custom: '' },
+        { id: 'b', selected: [], custom: 'please be brief' },
+      ] }) }] } } },
+    ]
+    const rows = extractMessages(events)
+    assert.deepEqual(rows.map((row) => [row.kind, row.text]), [
+      ['question', 'Layout：Which?\nAnything else?'],
+      ['answer', 'Layout：Sidebar\nAnything else?：please be brief'],
+    ])
+    assert.equal(rows[1].role, 'user')
+    assert.equal(extractMessages(events, { advanced: true }).some((row) => row.kind === 'tool-result'), false, 'the answer is not also a raw tool result')
+  })
+
+  it('renders custom answers overriding a single choice and joining a multi choice', () => {
+    assert.equal(answersText([{ id: 'x', question: 'Pick', header: '' }], JSON.stringify({ answers: [{ id: 'x', selected: ['A'], custom: 'B' }] })), 'Pick：A；B')
+    assert.equal(answersText([{ id: 'x', header: 'H' }], JSON.stringify({ answers: [{ id: 'x', selected: [] }] })), 'H：（跳过）')
+    assert.equal(answersText([{ id: 'x' }], 'not json'), '')
+  })
+
+  it('reads a compaction summary stored as content blocks and as an old string', () => {
+    const modern = extractMessages([{ seq: 1, type: 'compaction/summary', data: { summary: [
+      { type: 'text', text: 'handoff notes' },
+    ] } }], { advanced: true })
+    assert.equal(modern[0].kind, 'summary')
+    assert.equal(modern[0].text, 'handoff notes')
+    const legacy = extractMessages([{ seq: 1, type: 'compaction/summary', data: { summary: 'old summary' } }], { advanced: true })
+    assert.equal(legacy[0].text, 'old summary')
+  })
+
+  it('ignores model-only replacement copies from rc.4 compaction', () => {
+    const events = [
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'original' }] } },
+      { seq: 2, type: 'tool/result', data: { message: { content: [{ type: 'text', text: 'big original result' }] } } },
+      { seq: 100, type: 'tool/result', surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, data: { message: { content: [{ type: 'text', text: 'short rewrite' }] } } },
+      { seq: 101, type: 'user/message', surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 }, data: { source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'checkpoint' }] } },
+      { seq: 102, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'new question' }] } },
+    ]
+    const plain = extractMessages(events)
+    assert.deepEqual(plain.map((row) => row.text), ['original', 'new question'])
+    const advanced = extractMessages(events, { advanced: true })
+    assert.equal(advanced.filter((row) => row.kind === 'tool-result').length, 1)
+    assert.equal(advanced.find((row) => row.kind === 'tool-result').text, 'big original result')
+  })
+})
+
+describe('structured binding decisions', () => {
+  it('normalises conversation URLs before comparing and storing', () => {
+    const first = recordBinding('s1', 'glm-cn', ' https://chatglm.cn/chat/group/abc#frag ')
+    assert.equal(first.status, 'written')
+    assert.equal(first.conversationRef, 'https://chatglm.cn/chat/group/abc')
+    assert.equal(recordBinding('s1', 'glm-cn', 'https://chatglm.cn/chat/group/abc').status, 'unchanged')
+    assert.equal(recordBinding('session-s2', 'glm-cn', 'https://chatglm.cn/chat/group/abc').status, 'conflict')
+    assert.equal(recordBinding('s2', 'glm-cn', 'https://chatglm.cn/chat/group/abc').owner, 's1')
+    assert.equal(readBinding('s2', 'glm-cn'), undefined)
+  })
+
+  it('treats the same URL on different providers as independent', () => {
+    assert.equal(recordBinding('s1', 'kimi', 'https://www.kimi.com/chat/abc').status, 'written')
+    assert.equal(recordBinding('s2', 'glm-cn', 'https://chatglm.cn/chat/group/abc').status, 'conflict')
+    assert.equal(recordBinding('s2', 'qwen-cn', 'https://www.qianwen.com/qianwen/?sessionId=x').status, 'written')
+  })
+
+  it('does not delete every provider when an explicit provider is invalid', () => {
+    recordBinding('s3', 'glm-cn', 'https://chatglm.cn/chat/group/z')
+    assert.equal(deleteBinding('s3', '../bad'), false)
+    assert.equal(readBinding('s3', 'glm-cn'), 'https://chatglm.cn/chat/group/z')
+  })
+})
+
 describe('guest session snapshot', () => {
   it('round-trips storage and cookies', () => {
     saveGuestSession([['userToken', 'tok'], ['__appKit_userInfo', '{}']], 'a=1; b=2')
@@ -411,6 +518,48 @@ describe('guest session snapshot', () => {
   it('drops malformed storage entries', () => {
     saveGuestSession([['ok', 'v'], ['bad'], 'nope', [1, 2], [null, null]], '')
     assert.deepEqual(loadGuestSession().storage, [['ok', 'v']])
+  })
+})
+
+
+describe('classifying login state honestly', () => {
+  const jwt = (claims) => 'h.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.s'
+  it('classifies a GLM-style guest JWT pair as anonymous rather than a login', () => {
+    const token = jwt({ is_guest: true, uid: 'guest-1' })
+    const refresh = jwt({ is_guest: true, uid: 'guest-1' })
+    assert.equal(classifyGuestState([], 'chatglm_token=' + token + '; chatglm_refresh_token=' + refresh), 'anonymous')
+    assert.equal(classifyGuestState([['selected_model', 'glm-4']], 'chatglm_token=' + token), 'anonymous')
+  })
+
+  it('recognises an explicit non-guest claim, and stays unknown for opaque tokens', () => {
+    assert.equal(classifyGuestState([], 'chatglm_token=' + jwt({ is_guest: false })), 'account')
+    assert.equal(classifyGuestState([['userToken', 'opaque-token-value']], 'sid=1'), 'unknown')
+  })
+
+  it('never lets a guest save overwrite an account snapshot', () => {
+    saveGuestSession([['userToken', 'opaque']], '', 'glm-cn', { login: 'account' })
+    const guest = saveGuestSession([['selected_model', 'glm-4']], 'chatglm_token=' + jwt({ is_guest: true }), 'glm-cn', { login: 'anonymous' })
+    assert.equal(guest.kept, true)
+    const loaded = loadGuestSession('glm-cn')
+    assert.equal(loaded.login, 'account')
+    assert.deepEqual(loaded.storage, [['userToken', 'opaque']])
+    assert.equal(loaded.cookie, '')
+  })
+
+  it('records the honest login kind on a new anonymous save and reports it back', () => {
+    const saved = saveGuestSession([['selected_model', 'glm-4']], 'sid=guest', 'kimi', { login: 'anonymous' })
+    assert.equal(saved.login, 'anonymous')
+    assert.equal(saved.trusted, false)
+    const loaded = loadGuestSession('kimi')
+    assert.equal(loaded.login, 'anonymous')
+    assert.equal(loaded.trusted, false)
+  })
+
+  it('reads a version-2 snapshot from a guest as anonymous when its JWTs say so', () => {
+    const token = 'h.' + Buffer.from(JSON.stringify({ is_guest: true })).toString('base64url') + '.s'
+    writeFileSync(sessionFile('qwen-cn'), JSON.stringify({ version: 2, provider: 'qwen-cn', storage: [['selected_model', 'q']], cookie: token }), 'utf8')
+    const loaded = loadGuestSession('qwen-cn')
+    assert.equal(loaded.login, 'anonymous')
   })
 })
 

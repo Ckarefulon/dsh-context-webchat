@@ -1073,11 +1073,14 @@ export function classifyGuestState(storage, cookie) {
   let account = 0
   let anonymous = 0
   const inspect = (text) => {
-    if (typeof text !== 'string' || text.indexOf('.') === -1) return
-    const candidates = text.match(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g) ?? []
-    for (const token of candidates) {
+    // A cookie string often carries punctuation around values (or a raw value
+    // pasted into localStorage). Take a broad JWT-shaped run, then take its
+    // first three dot-separated pieces; base64url and JSON never contain '.'.
+    const candidates = text.match(/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g) ?? []
+    for (const candidate of candidates) {
+      const parts = candidate.split('.')
       try {
-        const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
+        const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
         if (typeof claims !== 'object' || claims === null) continue
         if (claims.is_guest === true || claims.guest === true) anonymous += 1
         else if (claims.is_guest === false || claims.guest === false) account += 1
@@ -1124,11 +1127,6 @@ export function saveGuestSession(storage, cookie, provider = 'deepseek', info = 
     ? storage.filter((pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string')
     : []
   const cookieText = typeof cookie === 'string' ? cookie : ''
-  if (pairs.length === 0 && cookieText === '') {
-    const empty = { version: 3, provider: id, storage: [], cookie: '', login: 'unknown', trusted: false }
-    writeJsonFile(sessionFile(id), empty)
-    return empty
-  }
   const inspected = classifyGuestState(pairs, cookieText)
   const reported = normalizeLoginKind(info?.login)
   // Explicit page state wins; a token inspection can only downgrade an
@@ -1136,6 +1134,7 @@ export function saveGuestSession(storage, cookie, provider = 'deepseek', info = 
   let login = reported || inspected
   if (reported === 'account' && inspected === 'anonymous') login = 'anonymous'
   if (reported === 'unknown') login = inspected
+  if (pairs.length === 0 && cookieText === '') login = 'unknown'
   const trusted = login === 'account'
   const snapshot = {
     version: 3,
@@ -1151,8 +1150,8 @@ export function saveGuestSession(storage, cookie, provider = 'deepseek', info = 
     cookies: { readable: cookieText !== '', httpOnly: 'not-visible-to-page' },
   }
   const previous = loadGuestSession(id)
-  if (previous !== null && previous.login === 'account' && login !== 'account') {
-    return { ...previous, kept: true, attemptedLogin: login }
+  if (previous !== null && previous.login === 'account' && snapshot.login !== 'account') {
+    return { ...previous, kept: true, attemptedLogin: snapshot.login }
   }
   writeJsonFile(sessionFile(id), snapshot)
   return snapshot
