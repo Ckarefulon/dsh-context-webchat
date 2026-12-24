@@ -592,6 +592,45 @@ describe('binding route', () => {
     assert.equal(status, 400)
     assert.equal(body.ok, false)
   })
+
+  it('only moves a conversation from one Session to another when takeover is explicit', async () => {
+    const host = hostWith(undefined)
+    const ref = 'https://chatglm.cn/chat/group/shared-1'
+    await host.call(ROUTES.binding, {
+      method: 'POST',
+      body: { dshSessionId: 'tk-owner-a', provider: 'glm-cn', conversationId: ref },
+    })
+
+    // Ordinary binding write (and URL observation) still refuses to steal it.
+    const refused = await host.call(ROUTES.binding, {
+      method: 'POST',
+      body: { dshSessionId: 'tk-owner-b', provider: 'glm-cn', conversationId: ref },
+    })
+    assert.equal(refused.status, 409)
+    assert.equal(refused.body.ownerSessionId, 'tk-owner-a')
+    assert.equal((await host.call(ROUTES.binding, { query: 'sessionId=tk-owner-b&provider=glm-cn' })).body.conversationId, null)
+
+    // Explicit takeover after a real send re-points the conversation to the sender.
+    const taken = await host.call(ROUTES.binding, {
+      method: 'POST',
+      body: { dshSessionId: 'tk-owner-b', provider: 'glm-cn', conversationId: ref, takeover: true },
+    })
+    assert.equal(taken.status, 200)
+    assert.equal(taken.body.ok, true)
+    assert.equal(taken.body.previousOwnerSessionId, 'tk-owner-a')
+    assert.equal((await host.call(ROUTES.binding, { query: 'sessionId=tk-owner-b&provider=glm-cn' })).body.conversationId, ref)
+    assert.equal((await host.call(ROUTES.binding, { query: 'sessionId=tk-owner-a&provider=glm-cn' })).body.conversationId, null)
+    assert.equal((await host.call(ROUTES.binding, { query: 'provider=glm-cn&conversationId=' + encodeURIComponent(ref) })).body.dshSessionId, 'tk-owner-b')
+
+    // Taking over a conversation with no current owner also succeeds.
+    const freeRef = 'https://chatglm.cn/chat/group/free-1'
+    const free = await host.call(ROUTES.binding, {
+      method: 'POST',
+      body: { dshSessionId: 'tk-owner-b', provider: 'glm-cn', conversationId: freeRef, takeover: true },
+    })
+    assert.equal(free.status, 200)
+    assert.equal(free.body.previousOwnerSessionId, undefined)
+  })
 })
 
 describe('diagnostics route', () => {
