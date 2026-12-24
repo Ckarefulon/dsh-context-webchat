@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-webchat",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Embeds a real web chat site (GLM, Qwen, Kimi, Doubao, Yuanbao, ChatGPT, Claude, Gemini, Grok and DeepSeek) in a DSH sidebar tab through the desktop shell's native browser guest, binds one conversation per DSH Session and provider, and pastes selected DSH context like Ctrl+V (background as a document, then your question) into the composer.",
   "keywords": [
     "dsh",

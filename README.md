@@ -54,7 +54,7 @@ guest, binding, login or fill code is needed.
 | **Real web app** | The site itself, in a sidebar tab. Not an iframe, not an API. |
 | **Quote interface first** | The tab opens on the context picker; 「返回网页」 switches to the embedded page. |
 | **Many sites** | GLM, Qwen, Kimi, Doubao, Yuanbao, ChatGPT, Claude, Gemini, Grok and DeepSeek. |
-| **Per-site login** | Each provider gets its own browser partition and its own saved login snapshot. |
+| **Per-site login** | Each provider gets its own browser partition and its own OS-encrypted login snapshot. |
 | **One conversation per DSH Session** | Every Session remembers a conversation on every site it has used. |
 | **Follows the session you switch to** | Switch DSH Sessions and the panel follows to that Session's conversation on the active site. |
 | **Manual context push** | Tick rows, add a question, preview it, then fill — or fill and send. |
@@ -252,13 +252,42 @@ on screen, so it is offered by default.
 
 - `bindings.json` — DSH Session id → provider → conversation URL. No message
   content, ever.
-- `sessions/<provider>.json` — a browser-state snapshot (the site's own
-  `localStorage` and readable cookie string), version 3. It is labelled
-  honestly: `login` is `account`, `anonymous`, or `unknown`, and `trusted` is
-  true only for an explicit account state. A site that issues visitor tokens to
-  everyone is `anonymous` even though it has tokens. An anonymous or unknown
-  snapshot never replaces a saved `account` snapshot. These files are still
-  **credentials**; treat the directory as you would a browser profile.
+- `sessions/<provider>.json` — a **version 4 encrypted** snapshot. Only
+  ciphertext is written to disk: the `storage` and `cookie` strings are sealed
+  with the operating system's credential protection — **Windows DPAPI**
+  (`ProtectedData`, `CurrentUser` scope), **macOS Keychain** or **Linux
+  `secret-tool`** (libsecret) holding an AES-256-GCM key — and files are written
+  with owner-only permissions (`0600` / `0700` directories on POSIX). The Host
+  never falls back to plaintext when the OS credential store is unavailable.
+  Non-auth `localStorage` preferences (theme, banners, selected model, etc.)
+  are **not** persisted; only keys matching auth/token/session/login patterns
+  are kept. Inside the sealed payload the state is still labelled honestly:
+  `login` is `account`, `anonymous`, or `unknown`, and `trusted` is true only
+  for an explicit account state. An anonymous or unknown snapshot never
+  replaces a saved `account` snapshot.
+
+  Older plaintext snapshots (`version` 2 or 3, and the pre-rename
+  `~/.dsh/dsh-deepseek-webchat/session.json`) are migrated to version 4
+  automatically on startup and read; the old plaintext file is replaced (or
+  deleted, for the pre-rename copy) once the encrypted write succeeds.
+
+**HTTP security (issue #1).** The unauthenticated `/session/restore` and
+`/session/save` endpoints **no longer exist**. All plugin routes are mounted on
+`connection.fetch` (so they pass through DSH's own Host/Origin fence and
+browser-session cookie authentication, never shadowing `/api` with an unadmitted
+`webServer` exact route), and additionally check:
+
+- loopback `Host`, matching `Origin` when present, and `Sec-Fetch-Site` not
+  `cross-site` on every request;
+- DSH `connection.admit()` / `requestRejection()` on every request — failing
+  closed (503/401/403) when `connection` is missing;
+- a per-process random `x-dsh-context-webchat-token` (issued only by the
+  authenticated `GET /bootstrap` route) on all write requests and on
+  `POST /session/unseal`, plus `POST`-only enforcement on seal/unseal.
+
+Saved guest tokens and cookies are never returned from a general HTTP route.
+The renderer keeps restored state for its `<webview>` partition and asks the
+Host only to seal/unseal the encrypted file on its own origin.
 
 **No telemetry.** The plugin makes no network request of its own. The only
 traffic is each site talking to itself inside its own guest.
@@ -356,14 +385,17 @@ Two halves, as DSH plugins are:
 **Host half** (`lib/index.js`, exports `.`) runs in the DSH Host process and
 serves six routes under `/api/dsh-context-webchat/`:
 
-| Route | Purpose |
-|---|---|
-| `state` | What the panel needs to describe itself. |
-| `messages?sessionId=[&advanced=1]` | The Session's quotable rows, filtered. |
-| `binding` | Read/write/forget the Session → provider → conversation map. |
-| `session/restore` | Hand back one provider's saved login state. |
-| `session/save` | Store one provider's login state. |
-| `diag` | Optional browser-half diagnostics. |
+| Route | Methods | Purpose |
+|---|---|---|
+| `bootstrap` | `GET` | Issue the per-process write-route token (requires DSH auth). |
+| `state` | `GET` | What the panel needs to describe itself. |
+| `messages?sessionId=[&advanced=1]` | `GET` | The Session's quotable rows, filtered. |
+| `binding` | `GET`, `POST` | Read (GET) / write, forget (POST + token) the Session → provider → conversation map. |
+| `session/unseal` | `POST` | Decrypt one provider's saved login state (requires DSH auth **and** token header). |
+| `session/seal` | `POST` | Encrypt and persist one provider's login state; returns counts only (requires token). |
+| `diag` | `GET`, `POST` | Optional browser-half diagnostics. |
+
+The legacy `session/restore` and `session/save` routes are gone.
 
 It reads messages through `ctx.sessionQuery.readSession()`, live-preferred, and
 reduces the raw event log with the same text-extraction rules the harness itself
