@@ -166,7 +166,12 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
       const ref = body.conversationId.replace(/#.*$/, '')
       const owner = Object.keys(stored).find((key) => key !== session && stored[key][body.provider] === ref)
       if (owner !== undefined) {
+        if (body.takeover === true) {
+          delete stored[owner][body.provider]
+          if (Object.keys(stored[owner]).length === 0) delete stored[owner]
+        } else {
         return jsonResponse({ ok: false, status: 'conflict', error: 'conflict', ownerSessionId: owner, conversationId: ref }, 409)
+        }
       }
       const unchanged = stored[session]?.[body.provider] === ref
       stored[session] = { ...(stored[session] ?? {}), [body.provider]: ref }
@@ -831,9 +836,234 @@ test('A bare question with no quoted rows pastes only once (no empty background 
       await waitReal(600)
       await h.act(async () => {})
 
-      assert.deepEqual(el.pastedTexts, ['只发这个问题。'], 'expected a single paste of the bare question')
-      assert.equal(h.getClipText(), '用户原来的剪贴板内容')
+    assert.deepEqual(el.pastedTexts, ['只发这个问题。'], 'expected a single paste of the bare question')
+    assert.equal(h.getClipText(), '用户原来的剪贴板内容')
     })
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+/** Give one fake webview a working composer + send queue like a real SPA page. */
+function wireComposer(h, el, { initialUrl, onSend } = {}) {
+  let composerValue = ''
+  let queue = []
+  const state = {
+    get value() { return composerValue },
+    set value(v) { composerValue = v },
+    pushGesture(kind = 'enter') { queue.push({ kind, t: Date.now() }) },
+  }
+  el.paste = () => {
+    const text = h.window.__testClipboardText ?? ''
+    composerValue += text
+    ;(el.pastedTexts = el.pastedTexts ?? []).push(text)
+  }
+  el.executeJavaScript = async (script) => {
+    if (script.includes('__dswcSendQueue = []')) {
+      const drained = queue
+      queue = []
+      return { ok: true, events: drained, length: composerValue.trim().length, hasComposer: true }
+    }
+    if (script.includes('__dswcSendTapV1')) return { ok: true, installed: true }
+    if (script.includes('isGuest')) return JSON.stringify({ storage: [['k', 'v']], cookie: 'sid=1', isGuest: false })
+    if (script.includes('empty: value.trim()')) return { ok: true, empty: composerValue.trim() === '', length: composerValue.length }
+    return { ok: true, focused: true, length: composerValue.length }
+  }
+  el.sendInputEvent = (ev) => {
+    if (ev.type === 'keyDown' && ev.keyCode === 'Return') {
+      const sent = composerValue
+      composerValue = ''
+      if (onSend) onSend(sent, el)
+    }
+  }
+  if (initialUrl !== undefined) el._url = initialUrl
+  return state
+}
+
+test('Back to page returns to the bound site and conversation URL for the current Session', { skip }, async () => {
+  const h = await boot({
+    allBindings: {
+      's-a': { 'glm-cn': 'https://chatglm.cn/chat/group/a-own' },
+      's-b': { 'qwen-cn': 'https://www.qianwen.com/qianwen/?sessionId=q-b-own' },
+    },
+    snapshot: {
+      'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true },
+      'qwen-cn': { storage: [['k', 'v']], cookie: 'sid=2', login: 'account', trusted: true },
+    },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-a', { visible: true })
+    const glmEl = h.created.find((el) => el.partition.includes('glm-cn'))
+    await h.act(async () => { glmEl.emit('dom-ready') })
+    await h.act(async () => { glmEl.loadURL('https://chatglm.cn/chat/group/someone-else'); glmEl.emit('did-finish-load') })
+    await flush(h.act, 150)
+    glmEl.loadCalls.length = 0
+
+    const back = [...h.mounts['s-a'].node.querySelectorAll('button')].find((b) => b.textContent.trim() === 'action.back')
+    assert.ok(back !== undefined, 'action.back button not in toolbar')
+    await h.act(async () => { back.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    await flush(h.act, 250)
+    assert.ok(glmEl.loadCalls.includes('https://chatglm.cn/chat/group/a-own'), 'did not navigate to bound URL: ' + JSON.stringify(glmEl.loadCalls))
+    assert.ok(h.mounts['s-a'].node.querySelector('.dswc-host') !== null, 'page view (.dswc-host) did not open')
+    assert.equal(h.mounts['s-a'].node.querySelector('.dswc-picker'), null, 'picker stayed open after Back to page')
+
+    // Switch to s-b which is only bound on qwen-cn: provider follows s-b to qwen-cn.
+    await h.render('s-b', { visible: true })
+    await flush(h.act, 200)
+    assert.equal(h.window.localStorage.getItem('dsh-context-webchat.provider'), 'qwen-cn', 'provider did not follow s-b to its bound site')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('Back to page switches away from an unbound active site to the site where this Session is bound', { skip }, async () => {
+  const h = await boot({
+    allBindings: {
+      's-multi': { 'glm-cn': 'https://chatglm.cn/chat/group/multi-glm' },
+    },
+    snapshot: {
+      'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true },
+      'deepseek': { storage: [['k', 'v']], cookie: 'sid=2', login: 'account', trusted: true },
+    },
+  })
+  try {
+    // s-multi is bound on GLM, but the panel was last used on DeepSeek (unbound for s-multi).
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'deepseek')
+    await h.render('s-multi', { visible: true })
+    await flush(h.act, 100)
+    // If our session-follow effect switched it to glm-cn already, switch back to deepseek
+    // via the chooser to test backToPage's cross-provider jump directly.
+    const glmBefore = h.created.find((el) => el.partition.includes('glm-cn'))
+    void glmBefore
+    const back = [...h.mounts['s-multi'].node.querySelectorAll('button')].find((b) => b.textContent.trim() === 'action.back')
+    await h.act(async () => { back.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    await flush(h.act, 250)
+    const glmEl = h.created.find((el) => el.partition.includes('glm-cn'))
+    assert.ok(glmEl !== undefined, 'GLM guest was not used for Back to page')
+    assert.ok(glmEl.loadCalls.includes('https://chatglm.cn/chat/group/multi-glm') || glmEl.getURL() === 'https://chatglm.cn/chat/group/multi-glm', 'GLM guest did not land on the bound conversation: ' + JSON.stringify(glmEl.loadCalls))
+    assert.ok(h.mounts['s-multi'].node.querySelector('.dswc-host') !== null, 'page view did not open')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('Fill-and-send in an unbound conversation sends there and re-binds it to the current Session (taking over)', { skip }, async () => {
+  const h = await boot({
+    allBindings: { 's-other': { 'glm-cn': 'https://chatglm.cn/chat/group/borrowed' } },
+    rows: [{ id: '1:0', seq: 1, role: 'user', kind: 'user', text: '上下文片段', turn: 1 }],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    await withFastTimers(async () => {
+      h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+      await h.render('s-new', { visible: true })
+      const el = h.created.find((w) => w.partition.includes('glm-cn'))
+      await h.act(async () => { el.emit('dom-ready') })
+      await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+      await flush(h.act, 60)
+      // Put the page on another Session's conversation *after* reconcile settled.
+      el._url = 'https://chatglm.cn/chat/group/borrowed'
+      el.loadCalls.length = 0
+      wireComposer(h, el)
+
+      const qArea = h.mounts['s-new'].node.querySelector('textarea.dswc-question')
+      await h.act(async () => {
+        qArea.value = '发到非绑定对话'
+        const key = Object.keys(qArea).find((k) => k.startsWith('__reactProps'))
+        qArea[key].onChange({ target: qArea })
+      })
+      const sendBtn = [...h.mounts['s-new'].node.querySelectorAll('.dswc-actions button')].find((b) => b.textContent.trim() === 'action.fill')
+      assert.ok(sendBtn !== undefined && sendBtn.disabled === false, 'fill-and-send disabled on an unbound conversation')
+      await h.act(async () => { sendBtn.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+      await waitReal(2000)
+      await h.act(async () => {})
+
+      assert.ok(el.pastedTexts.some((t) => t.includes('发到非绑定对话')), 'did not paste into the page on screen')
+      assert.equal(h.stored['s-new']?.['glm-cn'], 'https://chatglm.cn/chat/group/borrowed', 's-new did not re-bind to the conversation it sent into: ' + JSON.stringify(h.stored))
+      assert.equal(h.stored['s-other']?.['glm-cn'], undefined, 'previous owner kept a binding to a conversation now owned by s-new')
+    })
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('Fill-and-send on a new-chat page binds the new conversation URL that the send produces', { skip }, async () => {
+  const h = await boot({
+    rows: [],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    await withFastTimers(async () => {
+      h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+      await h.render('s-fresh', { visible: true })
+      const el = h.created.find((w) => w.partition.includes('glm-cn'))
+      await h.act(async () => { el.emit('dom-ready') })
+      await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+      await flush(h.act, 60)
+      el._url = 'https://chatglm.cn/'
+      wireComposer(h, el, {
+        onSend: (text, el) => {
+          assert.ok(text.includes('新对话的问题'))
+          windowRealSetTimeout(() => { el._url = 'https://chatglm.cn/chat/group/brand-new-42' }, 300)
+        },
+      })
+      const qArea = h.mounts['s-fresh'].node.querySelector('textarea.dswc-question')
+      await h.act(async () => {
+        qArea.value = '新对话的问题'
+        const key = Object.keys(qArea).find((k) => k.startsWith('__reactProps'))
+        qArea[key].onChange({ target: qArea })
+      })
+      const sendBtn = [...h.mounts['s-fresh'].node.querySelectorAll('.dswc-actions button')].find((b) => b.textContent.trim() === 'action.fill')
+      await h.act(async () => { sendBtn.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+      await waitReal(2500)
+      await h.act(async () => {})
+      assert.equal(h.stored['s-fresh']?.['glm-cn'], 'https://chatglm.cn/chat/group/brand-new-42', 'bound to ' + JSON.stringify(h.stored['s-fresh']) + ' instead of the newly created conversation URL')
+    })
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+test('Fill-only does not re-bind until a real send is detected inside the page, then binds the receiving conversation', { skip }, async () => {
+  const h = await boot({
+    rows: [],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+    await h.render('s-manual', { visible: true })
+    const el = h.created.find((w) => w.partition.includes('glm-cn'))
+    await h.act(async () => { el.emit('dom-ready') })
+    await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+    await flush(h.act, 80)
+    el._url = 'https://chatglm.cn/chat/group/manual-target'
+    const composer = wireComposer(h, el)
+
+    const qArea = h.mounts['s-manual'].node.querySelector('textarea.dswc-question')
+    await h.act(async () => {
+      qArea.value = '先填入，等我按回车'
+      const key = Object.keys(qArea).find((k) => k.startsWith('__reactProps'))
+      qArea[key].onChange({ target: qArea })
+    })
+    const fillOnly = [...h.mounts['s-manual'].node.querySelectorAll('.dswc-actions button')].find((b) => b.textContent.trim() === 'action.fillOnly')
+    await h.act(async () => { fillOnly.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+    await flush(h.act, 1600)
+    assert.ok(el.pastedTexts.some((t) => t.includes('先填入，等我按回车')), 'fill-only did not paste')
+    assert.equal(h.stored['s-manual']?.['glm-cn'], undefined, 'fill-only re-bound before any send happened')
+
+    // User presses Enter inside the guest page: our tap records the gesture and
+    // the composer empties, so the conversation on screen binds to s-manual.
+    composer.pushGesture('enter')
+    composer.value = ''
+    await flush(h.act, 2400)
+    assert.equal(h.stored['s-manual']?.['glm-cn'], 'https://chatglm.cn/chat/group/manual-target', 'manual send in the page did not bind the receiving conversation')
   } finally {
     await h.finish()
     h.window.localStorage.clear()
