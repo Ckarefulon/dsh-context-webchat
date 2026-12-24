@@ -52,11 +52,12 @@ guest, binding, login or fill code is needed.
 | | |
 |---|---|
 | **Real web app** | The site itself, in a sidebar tab. Not an iframe, not an API. |
-| **Quote interface first** | The tab opens on the context picker; 「返回网页」 switches to the embedded page. |
+| **Quote interface first** | The tab opens on the context picker; 「返回网页」 jumps to this Session's bound site and conversation and shows it. |
 | **Many sites** | GLM, Qwen, Kimi, Doubao, Yuanbao, ChatGPT, Claude, Gemini, Grok and DeepSeek. |
 | **Per-site login** | Each provider gets its own browser partition and its own OS-encrypted login snapshot. |
 | **One conversation per DSH Session** | Every Session remembers a conversation on every site it has used. |
-| **Follows the session you switch to** | Switch DSH Sessions and the panel follows to that Session's conversation on the active site. |
+| **Follows the session you switch to** | Switch DSH Sessions and the panel follows that Session's site and bound conversation. |
+| **Send in an unbound conversation, then re-bind** | You can send straight into whatever conversation the page shows (even one bound to another DSH Session); once the send is confirmed, that conversation is re-bound to the current DSH Session. |
 | **Manual context push** | Tick rows, add a question, preview it, then fill — or fill and send. |
 | **Questions included** | The agent's questions to you, their options, and your answers are quotable too. |
 | **Todo list included** | The agent's todo list is quotable without turning anything on. |
@@ -120,15 +121,16 @@ left in place; delete that directory to remove them too.
    The two groups fold; `↑`/`↓` reorder sites within a group. The choice is
    remembered, and each site has its own login.
 3. **Sign in** to that site. It is a normal browser login inside the panel.
-4. **Fill a quote into the site once** with 「仅填入」 or 「填入并发送」, then
-   send it (press Enter in the page, or let 「填入并发送」 do it). Most sites
-   create a conversation lazily, so the URL appears on that first send — the
-   plugin settles it for two readings and binds it to the current DSH Session.
-   The toolbar dot turns green. Merely opening the site or letting it redirect
-   to an old unowned chat does not bind that chat; only an explicit action from
-   this Session (fill/send, or 「解除绑定」 for a new conversation) makes a
-   later unowned conversation adoptable. A conversation another Session owns
-   is refused and shown as foreign.
+4. **Fill a quote into the site once** with 「填入并发送」 or 「仅填入」.
+   Sending does not require this Session to be bound to the page first — if
+   the page is showing a conversation this Session has not bound (even one
+   bound to another DSH Session), it sends right there, and once the send is
+   confirmed (the composer clears, and the conversation URL is read after any
+   new-chat redirect) that conversation is **re-bound to the current DSH
+   Session**. 「仅填入」 only pastes; when you press Enter yourself inside the
+   page, a passive listener notices the real submit and re-binds the
+   conversation that received it. Merely opening the site or letting it
+   redirect to an old chat never binds or steals a conversation on its own.
 5. **Quote context.** The list opens scrolled to the newest rows. The panel has
    two views, and a segmented switch in the top strip decides which one the list
    shows:
@@ -170,10 +172,14 @@ left in place; delete that directory to remove them too.
 
 The toolbar also has a site button (reopen the chooser), 「刷新」 (reload the
 page) and 「解除绑定」 (forget this Session's conversation on the current site).
+「返回网页」 (shown on the picker) always opens the conversation bound to the
+**current** DSH Session — switching to that Session's bound site first if the
+panel was left on another site — rather than showing whatever page another
+Session left behind.
 
-Switching to a different DSH Session moves the shared guest to *that* Session's
-conversation on the active site; if the Session was used on another site before,
-that site is selected instead. Only the visible foreground body can drive the
+Switching to a different DSH Session follows *that* Session's site (the site it
+last used, or the site it has a binding on) and moves the shared guest to its
+bound conversation there. Only the visible foreground body can drive the
 guest; hidden retained bodies stay quiet.
 
 ### Choosing how much of each turn to quote
