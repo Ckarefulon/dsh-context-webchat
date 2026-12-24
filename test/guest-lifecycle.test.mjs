@@ -89,6 +89,35 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
   globalThis.window = window
   globalThis.document = window.document
   Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
+  // Simulate the system clipboard in the host page. `paste()` on the fake
+  // webview reads `window.__testClipboardText`, which these writes update.
+  let clipText = '用户原来的剪贴板内容'
+  const clipboardWrites = []
+  class FakeClipboardItem {
+    constructor(map) { this._map = map; this.types = Object.keys(map) }
+    async getType(type) { return this._map[type] }
+  }
+  globalThis.ClipboardItem = FakeClipboardItem
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: {
+        writeText: async (text) => { clipText = text; clipboardWrites.push(text); window.__testClipboardText = text },
+        readText: async () => clipText,
+      read: async () => {
+        const snapshot = clipText
+        return [{ types: ['text/plain'], getType: async () => ({ text: async () => snapshot, size: snapshot.length }) }]
+      },
+        write: async (items) => {
+          if (items && items[0] && typeof items[0].getType === 'function') {
+            const blob = await items[0].getType('text/plain')
+            clipText = typeof blob.text === 'function' ? await blob.text() : String(blob)
+            window.__testClipboardText = clipText
+          }
+          window.__clipboardRestoreDone = true
+        },
+    },
+    configurable: true,
+  })
+  window.__getClipText = () => clipText
   globalThis.HTMLElement = window.HTMLElement
   globalThis.Element = window.Element
   globalThis.getComputedStyle = window.getComputedStyle.bind(window)
@@ -192,6 +221,7 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
     setAttribute(name, value) { this.attrs[name] = String(value); super.setAttribute(name, value) }
     addEventListener(type, fn) { super.addEventListener(type, fn) }
     emit(type) { this.dispatchEvent(new window.Event(type)) }
+    focus() { this.focusCalls = (this.focusCalls ?? 0) + 1 }
     getURL() { return this._url }
     loadURL(next) { this.loadCalls.push(next); this._url = next; return Promise.resolve() }
     reload() { this.reloadCalls += 1 }
@@ -202,7 +232,11 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
       return Promise.resolve('')
     }
     insertText(text) { this.insertCalls.push(text) }
-    sendInputEvent() {}
+    paste() {
+      this.pasteCalls = this.pasteCalls ?? []
+      this.pasteCalls.push(window.__testClipboardText ?? '')
+    }
+    sendInputEvent(ev) { (this.inputEvents = this.inputEvents ?? []).push(ev) }
     selectAll() {}
     delete() {}
     setUserAgent() {}
@@ -297,7 +331,7 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
     for (const slot of Object.keys(mounts)) await unmount(slot)
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)) })
   }
-  return { window, document: window.document, act, render, chooseProvider, unmount, finish, stored, calls, leases, released, created, mounts, status, fetchStub }
+  return { window, document: window.document, act, render, chooseProvider, unmount, finish, stored, calls, leases, released, created, mounts, status, fetchStub, clipboardWrites, getClipText: () => clipText }
 }
 
 test('a hidden Session body never drives, binds or navigates the shared guest', { skip }, async () => {
@@ -538,14 +572,21 @@ test('after this Session acts (fills the composer), the new conversation becomes
     // The site lands on its root; no conversation yet.
     await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
     await flush(h.act, 100)
-    // The composer scripts return objects (as Electron executeJavaScript does);
-    // the state probe returns JSON text.
+    // The composer scripts return objects (as Electron executeJavaScript does).
+    // A paste into the composer leaves its text in the textarea; `paste()` on
+    // the fake webview records what was in the (fake) system clipboard.
+    let composerValue = ''
     el.executeJavaScript = async (script) => {
       if (script.includes('isGuest')) return JSON.stringify({ storage: [['k', 'v']], cookie: 'sid=1', isGuest: false })
-      if (script.includes('composerFound') || script.includes('insertText')) return { ok: true, length: 0 }
-      return { ok: true, length: 0 }
+      if (script.includes('empty: value.trim()')) return { ok: true, empty: composerValue.trim() === '', length: composerValue.length }
+      return { ok: true, focused: true, length: composerValue.length }
     }
     el.insertText = async (text) => { el.insertCalls.push(text) }
+    el.paste = () => {
+      composerValue += window.__testClipboardText ?? ''
+      ;(el.pastedTexts = el.pastedTexts ?? []).push(window.__testClipboardText ?? '')
+    }
+    window.__testClipboardText = ''
     el.sendInputEvent = () => {}
     el.selectAll = () => {}
     el.delete = () => {}
@@ -559,9 +600,10 @@ test('after this Session acts (fills the composer), the new conversation becomes
     assert.ok(fill !== undefined && fill.disabled === false, 'fill-only button unavailable: ' + (fill && fill.textContent + ' disabled=' + fill.disabled))
     await h.act(async () => { fill.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
     // push waits 120 + clear (32) + 60 + etc.; wait generously.
-    await flush(h.act, 400)
-    assert.equal(el.insertCalls.length, 1, 'fill did not reach the guest composer')
-    assert.ok(el.insertCalls[0].includes('quote me'))
+    await flush(h.act, 1800)
+    assert.equal(el.insertCalls.length, 0, 'fill must not use insertText (it bypasses paste-to-file handlers)')
+    assert.ok(Array.isArray(el.pastedTexts) && el.pastedTexts.length >= 1, 'fill did not paste into the guest composer')
+    assert.ok(el.pastedTexts[0].includes('quote me'))
     // The site now creates a new conversation from that send.
     el.loadURL('https://chatglm.cn/chat/group/created-by-fill')
     for (let i = 0; i < 6; i += 1) { await h.act(async () => { el.emit('did-finish-load') }); await flush(h.act, 90) }
@@ -619,6 +661,176 @@ test('unmounting the last body releases its lease and removes its guest', { skip
     // A hidden->unmounted body releases the shared plugin guest only when the
     // plugin itself is disposed; hiding must never release the lease.
     assert.equal(h.released.length, 0, 'hiding/unmounting one of the retained views must not tear down the shared browser guest')
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+/** Run `fn` with long UI pacing delays compressed so a dwell of ~2s costs ~20ms. */
+async function waitReal(ms) {
+  // Use window's own setTimeout so compressed global setTimeout doesn't affect test waits.
+  await new Promise((resolve) => windowRealSetTimeout(resolve, ms))
+}
+const windowRealSetTimeout = setTimeout
+
+async function withFastTimers(fn) {
+  const realSetTimeout = globalThis.setTimeout
+  const realWindowSetTimeout = globalThis.window.setTimeout
+  // Only compress long pacing delays (paste settle 650ms, dwell ~1.8s, send probe 1200ms);
+  // leave short focus/microtask delays (16-60ms) at their real cadence.
+  globalThis.setTimeout = (cb, ms, ...rest) => realSetTimeout(cb, Number(ms) >= 400 ? 40 : ms, ...rest)
+  globalThis.window.setTimeout = globalThis.setTimeout
+  try {
+    return await fn()
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.window.setTimeout = realWindowSetTimeout
+  }
+}
+
+
+test('Fill-and-send is the primary button and pastes background then question like Ctrl+V before pressing Enter', { skip }, async () => {
+  const longBackground = '背景资料第一行：' + '很长的历史上下文。'.repeat(80)
+  const row = { id: '1:0', seq: 1, role: 'user', kind: 'user', text: longBackground, turn: 1 }
+  const h = await boot({
+    rows: [row],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    await withFastTimers(async () => {
+      h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+      await h.render('s-a', { visible: true })
+      const el = h.created[0]
+      await h.act(async () => { el.emit('dom-ready') })
+      await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+      await flush(h.act, 60)
+
+      let composerValue = ''
+      let fileCards = 0
+      const order = []
+      el.focusCalls = 0
+      let lastFocusAfterRestore = false
+      const origFocus = el.focus.bind(el)
+      el.focus = () => { lastFocusAfterRestore = h.window.__clipboardRestoreDone === true; origFocus() }
+      el.selectCalls = 0
+      el.deleteCalls = 0
+      el.selectAll = () => { el.selectCalls += 1 }
+      el.delete = () => { el.deleteCalls += 1 }
+      el.executeJavaScript = async (script) => {
+        if (script.includes('isGuest')) return JSON.stringify({ storage: [['k', 'v']], cookie: 'sid=1', isGuest: false })
+        if (script.includes('empty: value.trim()')) return { ok: true, empty: composerValue.trim() === '', length: composerValue.length }
+        return { ok: true, focused: true, length: composerValue.length }
+      }
+      // Simulate a site whose `onPaste` converts a long paste into a document card
+      // and leaves the text box itself empty.
+      el.pastedTexts = []
+      el.paste = () => {
+        const text = h.window.__testClipboardText ?? ''
+        el.pastedTexts.push(text)
+        order.push('paste:' + (text.includes('背景资料第一行') ? 'background' : 'other'))
+        if (text.length > 400) {
+          fileCards += 1
+        } else {
+          composerValue += text
+        }
+      }
+      el.inputEvents = []
+      el.sendInputEvent = (ev) => {
+        el.inputEvents.push(ev)
+        if (ev.type === 'keyDown' && ev.keyCode === 'Return') {
+          // Enter must arrive after the post-clipboard-restore refocus of the guest.
+          order.push('enter:focusAfterRestore=' + lastFocusAfterRestore)
+          composerValue = ''
+          fileCards = 0 // site consumes attachments + text on send
+        }
+      }
+
+      const rowEl = h.mounts['s-a'].node.querySelector('.dswc-row')
+      await h.act(async () => { rowEl.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+      await flush(h.act, 40)
+      const qArea = h.mounts['s-a'].node.querySelector('textarea.dswc-question')
+      assert.ok(qArea !== null, 'question textarea missing')
+      await h.act(async () => {
+        qArea.value = '请基于这份文档回答我的问题。'
+        const key = Object.keys(qArea).find((k) => k.startsWith('__reactProps'))
+        qArea[key].onChange({ target: qArea })
+      })
+
+      // Button layout: fill-only is plain and first; fill-and-send is primary.
+      const buttons = [...h.mounts['s-a'].node.querySelectorAll('.dswc-actions button')]
+      assert.equal(buttons[0].textContent.trim(), 'action.fillOnly')
+      assert.equal(buttons[0].className.includes('dswc-primary'), false)
+      assert.equal(buttons[1].textContent.trim(), 'action.fill')
+      assert.ok(buttons[1].className.includes('dswc-primary'), 'fill-and-send is not the primary button')
+
+      await h.act(async () => { buttons[1].dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+      await waitReal(1500)
+      await h.act(async () => {})
+
+      assert.equal(el.pastedTexts.length, 2, 'expected exactly two pastes (background, then question), got: ' + JSON.stringify(el.pastedTexts.map((s) => s.slice(0, 40))))
+      assert.ok(el.pastedTexts[0].includes('背景资料第一行'), 'paste 1 must carry the background')
+      assert.equal(el.pastedTexts[1], '请基于这份文档回答我的问题。', 'paste 2 must be the bare question, without blockquote prefixes')
+      assert.deepEqual(order.slice(0, 3), ['paste:background', 'paste:other', 'enter:focusAfterRestore=true'], 'order must be bg paste -> question paste -> Enter, got ' + JSON.stringify(order))
+      // Focus has to go to the webview element before each paste or Chromium pastes into the sidebar.
+      assert.ok(el.focusCalls >= 3, 'webview.focus() must be called to route paste into the guest')
+      // Never select-all + delete between paste 1 and paste 2, or an attachment chip / background would be wiped.
+      assert.equal(el.selectCalls, 0, 'must not select-all and wipe the converted document')
+      assert.equal(el.deleteCalls, 0)
+      // Clipboard restored to what the user had before clicking Fill and send.
+      assert.equal(h.getClipText(), '用户原来的剪贴板内容', 'original clipboard content was not restored')
+    })
+  } finally {
+    await h.finish()
+    h.window.localStorage.clear()
+  }
+})
+
+
+test('A bare question with no quoted rows pastes only once (no empty background paste)', { skip }, async () => {
+  const h = await boot({
+    rows: [{ id: '1:0', seq: 1, role: 'user', kind: 'user', text: 'unselected row', turn: 1 }],
+    snapshot: { 'glm-cn': { storage: [['k', 'v']], cookie: 'sid=1', login: 'account', trusted: true } },
+  })
+  try {
+    await withFastTimers(async () => {
+      h.window.localStorage.setItem('dsh-context-webchat.provider', 'glm-cn')
+      await h.render('s-a', { visible: true })
+      const el = h.created[0]
+      await h.act(async () => { el.emit('dom-ready') })
+      await h.act(async () => { el.loadURL('https://chatglm.cn/'); el.emit('did-finish-load') })
+      await flush(h.act, 60)
+
+      let composerValue = ''
+      el.executeJavaScript = async (script) => {
+        if (script.includes('isGuest')) return JSON.stringify({ storage: [['k', 'v']], cookie: 'sid=1', isGuest: false })
+        if (script.includes('empty: value.trim()')) return { ok: true, empty: composerValue.trim() === '', length: composerValue.length }
+        return { ok: true, focused: true, length: composerValue.length }
+      }
+      el.pastedTexts = []
+      el.paste = () => {
+        const text = h.window.__testClipboardText ?? ''
+        el.pastedTexts.push(text)
+        composerValue += text
+      }
+      el.sendInputEvent = () => {}
+
+      const qArea = h.mounts['s-a'].node.querySelector('textarea.dswc-question')
+      await h.act(async () => {
+        qArea.value = '只发这个问题。'
+        const key = Object.keys(qArea).find((k) => k.startsWith('__reactProps'))
+        qArea[key].onChange({ target: qArea })
+      })
+      const fillOnly = [...h.mounts['s-a'].node.querySelectorAll('.dswc-actions button')].find((b) => b.textContent.trim() === 'action.fillOnly')
+      assert.equal(fillOnly.disabled, false, 'fillOnly still disabled; text=' + JSON.stringify(qArea.value))
+      await h.act(async () => { fillOnly.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true })) })
+      await waitReal(600)
+      await h.act(async () => {})
+
+      assert.deepEqual(el.pastedTexts, ['只发这个问题。'], 'expected a single paste of the bare question')
+      assert.equal(h.getClipText(), '用户原来的剪贴板内容')
+    })
   } finally {
     await h.finish()
     h.window.localStorage.clear()

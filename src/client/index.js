@@ -379,7 +379,9 @@ window.__ModuleLoader__.load({
 			'picker.question': '要一起发送的问题或指令（可选）',
 			'picker.questionPlaceholder': '例如：请基于以上内容，帮我补充一个更完整的方案。',
 			'picker.preview': '将填入聊天输入框的内容',
-			'picker.hint': '默认「仅填入」：内容进入聊天输入框，由你确认后自己按 Enter。',
+			'picker.hint': '「填入并发送」会先像 Ctrl+V 一样粘贴背景（网站会自动把长文本转成文档/附件），再粘贴你的问题，最后模拟按一次 Enter 发送。',
+			'picker.fillOnlyHint': '只像 Ctrl+V 一样粘贴进输入框（长背景会被网站自动转成文档/附件，问题随后贴在输入框里），由你确认后自己按 Enter。',
+			'picker.fillSendHint': '第一次粘贴背景（网站自动转成文档/附件），第二次粘贴你的问题，最后模拟按一次 Enter 发送。至少间隔 20 秒、每小时不超过 12 次。',
 			'toast.sent': '已发送到 {provider}（{count} 字）。',
 			'toast.sendPending': '已填入 {provider} 输入框，但自动发送没有生效 —— 请手动按 Enter。',
 			'toast.tooFast': '刚发过一条，请等 {seconds} 秒再发。',
@@ -508,7 +510,9 @@ window.__ModuleLoader__.load({
 			'picker.question': 'Question or instruction to send along (optional)',
 			'picker.questionPlaceholder': 'e.g. Based on the above, help me draft a more complete plan.',
 			'picker.preview': 'What will be filled into the chat composer',
-			'picker.hint': 'The default is Fill only: the text lands in the chat composer and you press Enter there yourself.',
+			'picker.hint': 'Fill and send pastes the background like Ctrl+V (sites turn long text into a document), then your question, then presses Enter.',
+			'picker.fillOnlyHint': 'Paste like Ctrl+V into the composer (long background turns into a document, your question lands after it), then press Enter yourself.',
+			'picker.fillSendHint': 'Paste 1 sends the background (turned into a document by the site), paste 2 sends your question, then a real Enter is pressed. At least 20s between sends and at most 12 per hour.',
 			'toast.sent': 'Sent to {provider} ({count} chars).',
 			'toast.sendPending': 'Filled the {provider} composer, but the automatic send did not take — press Enter there yourself.',
 			'toast.tooFast': 'Just sent one; give it {seconds}s before the next.',
@@ -2557,6 +2561,9 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * Compose the blockquote plus the user's own question.
+		 *
+		 * Returns the combined text for preview/copy; `composeParts` keeps the
+		 * background and the question separate for the two native pastes.
 		 * @param rows - the selected messages, in log order.
 		 * @param labels - role and kind labels.
 		 * @param question - the user's question or instruction.
@@ -2564,6 +2571,24 @@ window.__ModuleLoader__.load({
 		 * @returns the text to place in the DeepSeek composer.
 		 */
 		function compose(rows, labels, question, options = {}) {
+			return composeParts(rows, labels, question, options).combined
+		}
+
+		/**
+		 * Split what is being filled into the background paste and the question paste.
+		 *
+		 * The background is pasted first so sites whose `onPaste` handler turns a
+		 * long paste into a document attachment can convert it; the question is
+		 * pasted second into the composer itself. They are joined for display
+		 * with a blank line rather than a `---` rule, because that separator only
+		 * made sense when both halves were typed into one box.
+		 * @param rows - selected message rows.
+		 * @param labels - role and kind labels.
+		 * @param question - the user's question or instruction.
+		 * @param options - `{ preamble }`.
+		 * @returns `{ background, question, combined }`.
+		 */
+		function composeParts(rows, labels, question, options = {}) {
 			const blocks = []
 			for (const row of rows) {
 				// Every row is labelled by what it is, not just by who said it:
@@ -2579,9 +2604,17 @@ window.__ModuleLoader__.load({
 			const chunks = []
 			// The note explains the blockquotes, so it is pointless without them —
 			// a bare question needs no account of where it came from.
-			if (quoted !== '') chunks.push(note === '' ? quoted : note + '\n\n' + quoted)
+			// Keep `background` derived from `quoted` only — when nothing is
+			// quoted, `chunks[0]` is the question, and using `chunks[0]` as the
+			// background would paste the question twice.
+			const background = quoted === '' ? '' : (note === '' ? quoted : note + '\n\n' + quoted)
+			if (background !== '') chunks.push(background)
 			if (asked !== '') chunks.push(asked)
-			return chunks.join('\n\n---\n\n')
+			return {
+				background,
+				question: asked,
+				combined: chunks.join('\n\n'),
+			}
 		}
 
 		/**
@@ -2775,18 +2808,37 @@ window.__ModuleLoader__.load({
 		 * The earlier implementation wrote `.value` through the native setter and
 		 * dispatched synthetic `input`/`KeyboardEvent`s. It worked, but it is also
 		 * exactly the fingerprint of an automation script: a message that appears
-		 * with no `beforeinput`, no clipboard and no key events at all, submitted
-		 * by a `keydown` whose `isTrusted` is false. Chat sites have every reason
-		 * to notice that profile, and an account they notice is an account they
-		 * can throttle — which is precisely why DeepSeek is marked "not
-		 * recommended" in the provider list.
+		 * with no clipboard and no key events at all, submitted by a `keydown`
+		 * whose `isTrusted` is false. The next step used `insertText`, which is
+		 * the IME-commit channel: it produces trusted `beforeinput`/`input` of
+		 * type `insertText` with no `paste` event and no `clipboardData` at all.
+		 * Sites that turn a long Ctrl+V into a document attachment hook `paste`
+		 * (and read `clipboardData.getData('text/plain')`), so `insertText` never
+		 * triggered the conversion — a 50 KB log landed straight in the box.
 		 *
-		 * So both halves go through Electron's real input pipeline instead:
+		 * So filling now goes through a real Ctrl+V paste:
 		 *
-		 * - **Filling** uses `<webview>.insertText(text)`, which is the same
-		 *   channel an IME commit or a paste takes. It produces genuine,
-		 *   trusted `beforeinput`/`input` events, and the page's own framework
-		 *   commits the change the way it does for a person typing.
+		 * - **Paste 1 — background**: write `parts.background` to the system
+		 *   clipboard, give the guest real focus (`element.focus()` plus
+		 *   `el.focus()` inside the page — verified in Electron: without the
+		 *   webview-level focus, `paste()` is swallowed by the sidebar's own
+		 *   button focus and nothing arrives), then call `<webview>.paste()`.
+		 *   That runs Electron's real paste command: the page receives a
+		 *   `paste` event with `isTrusted === true` and a real `DataTransfer`,
+		 *   and `beforeinput` with `inputType: "insertFromPaste"`. A site that
+		 *   converts long pastes into files converts it here, leaving the
+		 *   composer empty with an attachment card beside it.
+		 * - **Paste 2 — question**: after giving the attachment card time to
+		 *   settle, focus the composer again, move the caret to the end
+		 *   (without clearing anything — clearing would eat an attachment
+		 *   chip or the user's own draft), and paste `parts.question`.
+		 * - **Clipboard hygiene**: while the guest is focused the host document
+		 *   cannot call `navigator.clipboard.writeText` (Chromium rejects it
+		 *   with `Document is not focused`, also verified in Electron). So each
+		 *   clipboard write briefly returns focus to the host window
+		 *   (`window.focus()`), performs the write with a timeout guard, and
+		 *   then hands focus back to the guest. The user's previous clipboard
+		 *   contents are captured up front and restored in `finally`.
 		 * - **Submitting** uses `<webview>.sendInputEvent()` to press Enter for
 		 *   real — a `keyDown`/`keyUp` pair delivered by the browser, not
 		 *   constructed in the page — so the site's own `onKeyDown` runs and its
@@ -2799,11 +2851,14 @@ window.__ModuleLoader__.load({
 		 */
 
 		/**
-		 * The script that focuses a provider's composer and reports its state.
+		 * The script that focuses a provider's composer and places the caret at
+		 * its end.
 		 *
 		 * Focus has to be real before either native call: `insertText` and
-		 * `selectAll`/`delete` act on the focused element, and a `<webview>` whose
-		 * page has never been clicked has focus nowhere in particular.
+		 * `paste()` act on the focused element, and a `<webview>` whose page has
+		 * never been clicked has focus nowhere in particular. The caret is moved
+		 * to the end (without selecting or deleting existing text) so the second
+		 * paste lands after anything already there rather than replacing it.
 		 * @param provider - registry entry.
 		 * @returns a self-contained script expression.
 		 */
@@ -2813,6 +2868,13 @@ window.__ModuleLoader__.load({
 				+ ' var el = ' + composerPickScript(provider) + ';'
 				+ ' if (!el) return { ok: false, error: "no-composer" };'
 				+ ' el.focus();'
+				+ ' if (el.value != null && typeof el.setSelectionRange === "function") {'
+				+ ' var n = el.value.length; el.setSelectionRange(n, n);'
+				+ ' } else if (el.isContentEditable && typeof window.getSelection === "function") {'
+				+ ' var s = window.getSelection(); var r = document.createRange();'
+				+ ' r.selectNodeContents(el); r.collapse(false);'
+				+ ' s.removeAllRanges(); s.addRange(r);'
+				+ ' }'
 				+ ' var value = el.value != null ? String(el.value) : String(el.innerText != null ? el.innerText : (el.textContent || ""));'
 				+ ' return { ok: true, focused: document.activeElement === el, length: value.length };'
 				+ ' } catch (error) {'
@@ -2861,61 +2923,226 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * Whether this shell's webview carries Electron's native input channel.
-		 * @returns true when both `insertText` and `sendInputEvent` exist.
+		 * @returns true when `paste` and `sendInputEvent` exist.
 		 */
 		function hasNativeInput(record = guest) {
 			if (record === null || record === undefined) return false
 			const element = record.element
-			return typeof element.insertText === 'function'
+			return typeof element.paste === 'function'
 				&& typeof element.sendInputEvent === 'function'
 		}
 
 		/**
-		 * Empty the composer through real editing commands.
-		 *
-		 * `selectAll` + `delete` are the browser's own commands (the same ones a
-		 * Ctrl+A then Backspace runs), so the page sees a normal edit rather than
-		 * a value overwritten from outside.
-		 * @returns `{ ok }`, or `{ ok: false, error }`.
+		 * Read the user's clipboard once before touching it, so it can be put
+		 * back afterwards. Reads both `text/plain` and `text/html` as blobs so a
+		 * copied rich-text block survives as more than plain text. Returns
+		 * `null` when the browser will not let the host read it.
 		 */
-		async function clearComposer(record = guest) {
-			if (record === null || record === undefined) return { ok: false, error: 'no-guest' }
+		async function saveClipboard() {
 			try {
-				record.element.selectAll()
-				// A microtask hop between the two commands, so the selection has
-				// been applied before the delete reads it.
-				await new Promise((resolve) => setTimeout(resolve, 16))
-				record.element.delete()
-				await new Promise((resolve) => setTimeout(resolve, 16))
-				return { ok: true }
+				if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+					return null
+				}
+				const items = await withTimeout(navigator.clipboard.read(), 1500)
+				const saved = []
+				for (const item of items) {
+					const entries = []
+					for (const type of item.types) {
+						if (type !== 'text/plain' && type !== 'text/html') continue
+						try {
+							const blob = await withTimeout(item.getType(type), 1500)
+							entries.push([type, blob])
+						} catch (error) { /* one unreadable MIME type is not fatal */ }
+					}
+					if (entries.length > 0) saved.push(new ClipboardItem(Object.fromEntries(entries)))
+				}
+				return saved
 			} catch (error) {
-				return { ok: false, error: error instanceof Error ? error.message : String(error) }
+				// Permission denied, window not focused, or nothing text-like in it.
+				// Try plain text so we at least do not lose what was typed there.
+				try {
+					const text = await withTimeout(navigator.clipboard.readText(), 1000)
+					return typeof text === 'string' ? { plainText: text } : null
+				} catch (err) {
+					return null
+				}
+			}
+		}
+
+		/** Reject a promise after `ms` so a stuck clipboard prompt never hangs filling. */
+		function withTimeout(promise, ms) {
+			let timer
+			return Promise.race([
+				Promise.resolve(promise),
+				new Promise((_, reject) => {
+					timer = setTimeout(() => reject(new Error('clipboard-timeout')), ms)
+				}),
+			]).finally(() => clearTimeout(timer))
+		}
+
+		/**
+		 * Give the host document focus so Chromium lets it write the clipboard.
+		 *
+		 * Once a paste lands in the guest webview, `document.hasFocus()` in the
+		 * sidebar is false and `navigator.clipboard.writeText` throws
+		 * `NotAllowedError: Document is not focused`. Focusing the window and the
+		 * active button back in the sidebar restores it for the ~5 ms the write
+		 * takes; the guest is refocused immediately afterwards before pasting.
+		 */
+		async function focusHostForClipboard() {
+			try {
+				if (typeof window !== 'undefined' && typeof window.focus === 'function') window.focus()
+			} catch (error) { /* ignore */ }
+			await new Promise((resolve) => setTimeout(resolve, 40))
+		}
+
+		/**
+		 * Write text to the system clipboard from the host.
+		 * @returns true when the clipboard accepted the write.
+		 */
+		async function writeClipboardText(text) {
+			await focusHostForClipboard()
+			try {
+				if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+					await withTimeout(navigator.clipboard.writeText(text), 2000)
+					return true
+				}
+			} catch (error) {
+				// Fall through to the execCommand fallback.
+			}
+			try {
+				if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.body) return false
+				const area = document.createElement('textarea')
+				area.value = text
+				area.setAttribute('readonly', '')
+				area.setAttribute('aria-hidden', 'true')
+				area.style.position = 'fixed'
+				area.style.top = '-1000px'
+				area.style.opacity = '0'
+				document.body.appendChild(area)
+				area.focus()
+				if (typeof area.select === 'function') area.select()
+				const ok = typeof document.execCommand === 'function' && document.execCommand('copy') === true
+				document.body.removeChild(area)
+				return ok
+			} catch (error) {
+				return false
+			}
+		}
+
+		/** Put the user's previous clipboard contents back after filling. */
+		async function restoreClipboard(saved) {
+			if (saved === null || saved === undefined) return
+			try {
+				if (Array.isArray(saved)) {
+					if (saved.length === 0) {
+						if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+							await writeClipboardText('')
+						}
+						return
+					}
+					await focusHostForClipboard()
+					await withTimeout(navigator.clipboard.write(saved), 2000)
+					return
+				}
+				if (typeof saved.plainText === 'string') await writeClipboardText(saved.plainText)
+			} catch (error) {
+				if (saved && typeof saved.plainText === 'string') {
+					try { await writeClipboardText(saved.plainText) } catch (err) { /* give up quietly */ }
+				}
 			}
 		}
 
 		/**
-		 * Fill the active guest's composer with a paste-like native insertion.
-		 * @param text - the text to place there.
+		 * Focus the guest webview itself, then focus the provider's composer inside it.
+		 * Both are needed: `element.focus()` routes keyboard/paste commands into
+		 * the `<webview>` rather than the sidebar's last-focused button, and
+		 * `el.focus()` inside the guest puts the caret in the input box.
+		 */
+		async function focusGuestComposer(provider, record) {
+			if (typeof record.element.focus === 'function') record.element.focus()
+			await new Promise((resolve) => setTimeout(resolve, 30))
+			const focused = await runInGuest(focusScript(provider), record)
+			if (focused.ok !== true) return focused
+			await new Promise((resolve) => setTimeout(resolve, 40))
+			return focused
+		}
+
+		/**
+		 * Perform one real paste of `text` into the provider's composer.
+		 *
+		 * `<webview>.paste()` is Electron's native paste command; it reads the
+		 * system clipboard and dispatches a trusted `paste` event carrying
+		 * `clipboardData`, which is what makes sites convert long text into an
+		 * attachment. `<webview>.sendInputEvent` Ctrl+V is the backup when
+		 * `paste()` throws.
+		 */
+		async function pasteIntoComposer(text, provider, record) {
+			const copied = await writeClipboardText(text)
+			if (!copied) return { ok: false, error: 'clipboard-write-failed' }
+			const focused = await focusGuestComposer(provider, record)
+			if (focused.ok !== true) return focused
+			try {
+				if (typeof record.element.paste === 'function') {
+					record.element.paste()
+				} else {
+					record.element.sendInputEvent({ type: 'keyDown', keyCode: 'v', modifiers: ['control'] })
+					record.element.sendInputEvent({ type: 'keyUp', keyCode: 'v', modifiers: ['control'] })
+				}
+			} catch (error) {
+				try {
+					record.element.sendInputEvent({ type: 'keyDown', keyCode: 'v', modifiers: ['control'] })
+					record.element.sendInputEvent({ type: 'keyUp', keyCode: 'v', modifiers: ['control'] })
+				} catch (err) {
+					return { ok: false, error: err instanceof Error ? err.message : String(err) }
+				}
+			}
+			// Give the page's paste handler time to convert long text into a
+			// document attachment and render the file card before the next paste.
+			await new Promise((resolve) => setTimeout(resolve, 650))
+			return { ok: true }
+		}
+
+		/**
+		 * Fill the active guest's composer with one or two native Ctrl+V pastes.
+		 * @param parts - string (legacy single paste) or `{ background, question }`.
 		 * @param provider - registry entry.
 		 * @returns a result describing what happened.
 		 */
-		async function fillComposer(text, provider, record = guest) {
+		async function fillComposer(parts, provider, record = guest) {
 			if (!hasNativeInput(record)) return { ok: false, error: 'no-native-input' }
-			const focused = await runInGuest(focusScript(provider), record)
-			if (focused.ok !== true) return focused
-			if (Number(focused.length) > 0) {
-				const cleared = await clearComposer(record)
-				if (cleared.ok !== true) return cleared
-			}
+			const first = typeof parts === 'string' ? parts : String(parts?.background ?? '')
+			const second = typeof parts === 'string' ? '' : String(parts?.question ?? '')
+			if (first.trim() === '' && second.trim() === '') return { ok: true, length: 0 }
+
+			const saved = await saveClipboard()
+			let length = 0
 			try {
-				await record.element.insertText(text)
-			} catch (error) {
-				return { ok: false, error: error instanceof Error ? error.message : String(error) }
+				if (first.trim() !== '') {
+					const pastedBg = await pasteIntoComposer(first, provider, record)
+					if (pastedBg.ok !== true) return pastedBg
+					const probeBg = await runInGuest(probeScript(provider), record)
+					if (probeBg.ok === true) length = Number(probeBg.length)
+				}
+				if (second.trim() !== '') {
+					// Refocus WITHOUT clearing: paste 1 may have become an attachment
+					// card (composer now empty), or a line of text in the box, and
+					// either way the question belongs after it.
+					const pastedQ = await pasteIntoComposer(second, provider, record)
+					if (pastedQ.ok !== true) return pastedQ
+					const probeQ = await runInGuest(probeScript(provider), record)
+					if (probeQ.ok !== true) return probeQ
+					length = Number(probeQ.length)
+				}
+				return { ok: true, length }
+			} finally {
+				// Leave focus back on the guest composer so Enter (human or plugin)
+				// goes to the chat page, and hand the clipboard back to the user.
+				try {
+					if (typeof record.element.focus === 'function') record.element.focus()
+				} catch (error) { /* ignore */ }
+				await restoreClipboard(saved)
 			}
-			await new Promise((resolve) => setTimeout(resolve, 60))
-			const probe = await runInGuest(probeScript(provider), record)
-			if (probe.ok !== true) return probe
-			return { ok: true, length: Number(probe.length) }
 		}
 
 		/**
@@ -3002,11 +3229,14 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * Put text into the active provider's composer and, when asked, submit it.
-		 * @param text - the text to place in the composer.
+		 * @param parts - string, or `{ background, question }` for a two-stage paste.
 		 * @param options - `{ send }` to submit it as well.
 		 * @returns `{ ok, length, sent, via?, error?, waitMs? }`.
 		 */
-		async function pushToProvider(text, options = {}) {
+		async function pushToProvider(parts, options = {}) {
+			const totalChars = typeof parts === 'string'
+				? parts.length
+				: String(parts?.background ?? '').length + String(parts?.question ?? '').length
 			const ctx = options.ctx ?? activeContext
 			const record = ctx === null || ctx === undefined ? guest : guests.get(ctx.providerId)
 			const provider = providerById(ctx?.providerId ?? activeProvider)
@@ -3023,7 +3253,7 @@ window.__ModuleLoader__.load({
 				const gate = sendGate()
 				if (gate.ok !== true) return { ok: false, error: gate.error, waitMs: gate.waitMs }
 			}
-			const filled = await fillComposer(text, provider, record)
+			const filled = await fillComposer(parts, provider, record)
 			if (filled.ok !== true) return filled
 			// The plugin has now acted on this page for this Session. A conversation
 			// that the site creates from here on (including after the human presses
@@ -3039,9 +3269,18 @@ window.__ModuleLoader__.load({
 			// Reading time, not a race: the composer has to have committed the new
 			// value before Enter means "send this".
 			await dwellDelay()
+			// Restoring the user's clipboard briefly focused the host window;
+			// hand focus back to the guest composer before pressing Enter.
+			if (ctx !== null && ctx !== undefined && !isOwner(ctx)) return { ...filled, sent: false, error: 'stale' }
+			const refocused = await focusGuestComposer(provider, record)
+			if (refocused.ok !== true) return { ...filled, sent: false, error: refocused.error }
 			const pressed = await pressEnter(record)
 			if (pressed.ok !== true) return { ...filled, sent: false, error: pressed.error }
-			if (await composerCleared(1200, provider, record)) return { ...filled, sent: true, via: 'enter' }
+			if (await composerCleared(1200, provider, record)) {
+				// Composer text cleared; if the background turned into an attachment
+				// chip, the site still had `length` characters of pasted background.
+				return { ...filled, length: Math.max(Number(filled.length) || 0, totalChars), sent: true, via: 'enter' }
+			}
 			// The site refused it (its handler is a no-op while the composer reads
 			// as unsubmittable). Leave the text there rather than trying a
 			// different programmatic way in.
@@ -4073,6 +4312,10 @@ window.__ModuleLoader__.load({
 				() => compose(chosen, labels, question, { preamble: note }),
 				[chosen, labels, question, note],
 			)
+			const previewParts = React.useMemo(
+				() => composeParts(chosen, labels, question, { preamble: note }),
+				[chosen, labels, question, note],
+			)
 
 			// The list opens on the newest rows, which is what a person wants to
 			// quote and where they expect to be looking.
@@ -4224,7 +4467,7 @@ window.__ModuleLoader__.load({
 						if (!pushingCtx.disposed) setToast(t('status.stale'))
 						return
 					}
-					const result = await pushToProvider(text, { send, ctx: pushingCtx })
+					const result = await pushToProvider(previewParts, { send, ctx: pushingCtx })
 					if (result.ok !== true) {
 						if (pushingCtx.disposed || pushingCtx.epoch !== pushingEpoch) return
 						if (result.error === 'stale') {
@@ -4265,14 +4508,14 @@ window.__ModuleLoader__.load({
 						setToast(format(t('toast.sendPending'), { provider: provider.name }))
 					} else {
 						setToast(format(t('toast.filled'), {
-							count: result.length ?? text.length,
+							count: text.length,
 							provider: provider.name,
 						}))
 					}
 				} finally {
 					if (!pushingCtx.disposed) setBusy(false)
 				}
-			}, [preview, t, replaceSelection, provider])
+			}, [preview, previewParts, t, replaceSelection, provider])
 
 			const copy = React.useCallback(async () => {
 				if (preview.trim() === '') return
@@ -5229,9 +5472,9 @@ window.__ModuleLoader__.load({
 							? null
 							: h('p', { key: 'gate', className: 'dswc-muted' }, gateNote),
 						// Two buttons, and which one you press *is* the choice, so
-						// there is no mode left on for the next push. 「仅填入」 keeps the
-						// primary weight: filling the composer is a text edit, and
-						// pressing Enter is the human's move.
+						// there is no mode left on for the next push. 「填入并发送」 is
+						// the primary button: paste background (long text turns into a
+						// document), paste question, then press Enter for real.
 						remoteMode
 							? h('div', { key: 'actions', className: 'dswc-actions' }, [
 							h('button', {
@@ -5255,17 +5498,17 @@ window.__ModuleLoader__.load({
 							h('button', {
 								key: 'fill',
 								type: 'button',
-								className: 'dswc-button dswc-primary',
+								className: 'dswc-button',
 								disabled: busy || preview.trim() === '' || provider === undefined,
-								title: t('picker.hint'),
+								title: t('picker.fillOnlyHint'),
 								onClick: () => void push(false),
 							}, t('action.fillOnly')),
 							h('button', {
 								key: 'send',
 								type: 'button',
-								className: 'dswc-button',
+								className: 'dswc-button dswc-primary',
 								disabled: busy || preview.trim() === '' || provider === undefined || gateNote !== '',
-								title: gateNote === '' ? t('picker.autoSendHint') : gateNote,
+								title: gateNote === '' ? t('picker.fillSendHint') : gateNote,
 								onClick: () => void push(true),
 							}, busy ? t('status.filling') : t('action.fill')),
 							h('button', {

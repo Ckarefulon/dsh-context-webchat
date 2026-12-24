@@ -2,8 +2,9 @@
 
 A [DSH](https://github.com/deepseek-ai) sidebar plugin that embeds **real web
 chat sites** next to your session, binds one conversation per DSH Session and
-provider, and fills selected DSH context into that site's composer as a
-blockquote — which you then send yourself.
+provider, and pastes selected DSH context into that site's composer like a real
+Ctrl+V — background first (so long logs become a document/attachment on sites
+that convert them), then your question, and optionally presses Enter for you.
 
 The tab opens on the **quote interface** by default. A first run asks you to
 choose a chat site; after that the chosen site is remembered. DeepSeek is
@@ -153,11 +154,19 @@ left in place; delete that directory to remove them too.
    is about to be sent. The list holds your turns, the assistant's replies,
    **the agent's todo list**, **the questions it asked you**, and **your
    answers** to them.
-6. **Press 「仅填入」.** The text lands in the site's composer through the
-   browser's own input channel, the panel returns to the page, and the selection
-   clears. Read it there and press Enter yourself — that is the normal path.
-   「填入并发送」 sits next to it: it presses Enter after a short pause, no more
-   than once every 20 seconds and twelve times an hour.
+6. **Press 「填入并发送」 or 「仅填入」.** Both fill through a **real clipboard
+   paste** (`<webview>.paste()` against the system clipboard, so the site sees
+   `isTrusted: true` `paste` and `insertFromPaste` events — not `insertText`,
+   which skips paste handlers entirely). Filling happens in **two pastes**:
+   first the background blockquote (with the 「附上说明」 preamble if ticked),
+   so sites that turn a long Ctrl+V into a document/attachment convert it into
+   a file card; then the question from the 「要一起发送的问题或指令」 box, pasted
+   after it without clearing the composer. Your previous clipboard contents are
+   restored afterwards.
+
+   「填入并发送」 is the primary button: after the two pastes and a short dwell
+   it presses Enter for real, no more than once every 20 seconds and twelve
+   times an hour. 「仅填入」 sits beside it and leaves the Enter key to you.
 
 The toolbar also has a site button (reopen the chooser), 「刷新」 (reload the
 page) and 「解除绑定」 (forget this Session's conversation on the current site).

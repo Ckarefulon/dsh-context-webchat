@@ -249,13 +249,15 @@ describe('registrations', () => {
 })
 
 describe('composer filling and sending', () => {
-  it('fills through the browser-owned text insertion, not a value write', () => {
-    // The composer is React-controlled, and the earlier implementation wrote
-    // `.value` through the native setter and dispatched a synthetic `input`
-    // event. That works, but it is also the exact fingerprint of a script: no
-    // `beforeinput`, no clipboard, no key events. `insertText` is the channel an
-    // IME commit or a paste takes, so the page sees a real, trusted edit.
-    assert.ok(bundle.includes('insertText('), 'the native insertion channel is not used')
+  it('fills through real clipboard pastes, never a value write or insertText', () => {
+    // Sites that turn a long paste into a document hook `paste` and read
+    // `clipboardData`. `insertText` sends `inputType: "insertText"` with no
+    // paste event at all, and a synthetic `ClipboardEvent` has isTrusted false.
+    // `<webview>.paste()` runs Electron's native paste command against the
+    // real system clipboard, producing isTrusted=true paste + insertFromPaste.
+    assert.ok(bundle.includes('record.element.paste()'), 'native webview.paste() is not used')
+    assert.ok(bundle.includes('typeof element.paste === \'function\''), 'native input gate must require paste()')
+    assert.equal(bundle.includes('element.insertText'), false, 'insertText is back — it bypasses site paste handlers')
     assert.equal(
       /getOwnPropertyDescriptor\(proto, "value"\)/.test(bundle),
       false,
@@ -316,24 +318,32 @@ describe('composer filling and sending', () => {
     assert.ok(/const pressed = await pressEnter\(record\)/.test(bundle))
   })
 
-  it('offers sending as a second button, not a mode left switched on', () => {
+  it('makes Fill-and-send the primary button and keeps Fill-only beside it, not a mode left on', () => {
     // Filling a composer is a text edit; submitting is a message this account
-    // sends. Only the second one is automation. It used to be a checkbox whose
-    // state outlived the push; now it is a property of the button pressed, so
-    // there is no switch left on for the next push.
+    // sends. The user asked for the main button to be Fill-and-send now that
+    // filling is a real paste that converts background into a document.
+    // Neither is a persistent toggle: which button is pressed decides this push.
     assert.equal(
       /React\.useState\(false\)\s*\n\s*\/\/ Pacing is advisory/.test(bundle)
         && bundle.includes('picker.autoSend'),
       false,
       'the auto-send switch is back',
     )
-    // Both buttons exist, every time, and the second one sends.
+    // Both buttons exist, every time, and Fill-and-send carries dswc-primary.
     assert.ok(bundle.includes("t('action.fillOnly')"), 'the fill-only button is gone')
     assert.ok(bundle.includes("t('action.fill')"), 'the fill-and-send button is gone')
     assert.ok(bundle.includes('void push(false)'))
     assert.ok(bundle.includes('void push(true)'))
+    const primaryOrder = bundle.indexOf("key: 'fill',")
+    const primarySend = bundle.indexOf("key: 'send',", primaryOrder)
+    const afterSend = bundle.indexOf("key: 'copy',", primarySend)
+    assert.ok(primaryOrder > 0 && primarySend > primaryOrder && afterSend > primarySend, 'fill-only -> send -> copy order missing')
+    const fillBlock = bundle.slice(primaryOrder, primarySend)
+    const sendBlock = bundle.slice(primarySend, afterSend)
+    assert.equal(fillBlock.includes('dswc-primary'), false, 'fill-only must not be the primary button')
+    assert.ok(sendBlock.includes('dswc-button dswc-primary'), 'fill-and-send must carry dswc-primary')
     // The pacing note explains a disabled send button rather than a mode.
-    assert.ok(bundle.includes('picker.autoSendHint'))
+    assert.ok(bundle.includes('picker.fillSendHint'))
   })
 
   it('treats a cleared composer as the receipt', () => {
