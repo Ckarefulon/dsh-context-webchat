@@ -298,13 +298,15 @@ window.__ModuleLoader__.load({
 		 * two lists agree.
 		 */
 		const ROUTES = {
+			bootstrap: '/api/dsh-context-webchat/bootstrap',
 			state: '/api/dsh-context-webchat/state',
 			messages: '/api/dsh-context-webchat/messages',
 			binding: '/api/dsh-context-webchat/binding',
-			sessionRestore: '/api/dsh-context-webchat/session/restore',
-			sessionSave: '/api/dsh-context-webchat/session/save',
+			sessionUnseal: '/api/dsh-context-webchat/session/unseal',
+			sessionSeal: '/api/dsh-context-webchat/session/seal',
 			diag: '/api/dsh-context-webchat/diag',
 		}
+		const ROUTE_TOKEN_HEADER = 'x-dsh-context-webchat-token'
 
 		/** Locale-owned copy. */
 		const zh = {
@@ -899,6 +901,50 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
+		 * Per-process token issued by the authenticated `/bootstrap` route and
+		 * attached to every non-GET Host request (defence in depth beside DSH's
+		 * own cookie / Host / Origin admission).
+		 */
+		let routeTokenPromise = null
+		function getRouteToken(force = false) {
+			if (!force && routeTokenPromise !== null) return routeTokenPromise
+			routeTokenPromise = callFetch(ROUTES.bootstrap, { method: 'GET', cache: 'no-store' })
+				.then((response) => (response.ok ? response.json() : null))
+				.then((payload) => (typeof payload?.token === 'string' ? payload.token : ''))
+				.catch(() => '')
+			return routeTokenPromise
+		}
+
+		/** Call `fetch`, falling back to `window.fetch` when not in lexical scope. */
+		function callFetch(url, init) {
+			if (typeof fetch === 'function') return fetch(url, init)
+			if (typeof window === 'object' && typeof window.fetch === 'function') return window.fetch(url, init)
+			throw new Error('fetch is unavailable')
+		}
+
+		/**
+		 * Fetch wrapper for this plugin's Host routes. Non-GET calls attach
+		 * `x-dsh-context-webchat-token`, and refresh it once on 401/403.
+		 */
+		async function apiFetch(url, init = {}) {
+			const method = String(init.method ?? 'GET').toUpperCase()
+			const buildInit = (token) => {
+				if (method === 'GET' || token === '') return { ...init, method }
+				return { ...init, method, headers: { ...(init.headers ?? {}), [ROUTE_TOKEN_HEADER]: token } }
+			}
+			if (method === 'GET') return callFetch(url, { ...init, method })
+			const firstToken = await getRouteToken(false)
+			let response = await callFetch(url, buildInit(firstToken))
+			if ((response.status === 401 || response.status === 403) && firstToken !== '') {
+				const freshToken = await getRouteToken(true)
+				if (freshToken !== '') response = await callFetch(url, buildInit(freshToken))
+			}
+			return response
+		}
+
+		// Warm the token in the background so the first write has it ready.
+		void getRouteToken(false)
+		/**
 		 * Record a visibility flip, and flag a burst.
 		 *
 		 * A flicker is a rate, so one reading of the counters cannot show it — they
@@ -931,7 +977,7 @@ window.__ModuleLoader__.load({
 		function postDiagnostics(extra) {
 			if (!diagnosticsOn) return
 			try {
-				void fetch(ROUTES.diag, {
+				void apiFetch(ROUTES.diag, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ ...diag, ...extra }),
@@ -1368,25 +1414,30 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * Ask the host to put one provider's saved login back.
+		 * Ask the host to unseal one provider's saved login snapshot.
+		 *
+		 * Uses `POST /session/unseal` behind DSH admission plus the per-process
+		 * route token — never the removed unauthenticated `/session/restore` path.
 		 * @param providerId - provider id.
 		 * @returns `{ storage, cookie }`, or null when nothing is saved.
 		 */
 		async function restoreGuestSession(providerId) {
 			try {
-				const response = await fetch(ROUTES.sessionRestore, {
+				const response = await apiFetch(ROUTES.sessionUnseal, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ provider: providerId }),
 				})
+				if (!response.ok) return null
 				const payload = await response.json()
-				if (payload === null || typeof payload !== 'object') return null
+				if (payload?.ok !== true) return null
 				const storage = Array.isArray(payload.storage) ? payload.storage : []
 				const cookie = typeof payload.cookie === 'string' ? payload.cookie : ''
 				if (storage.length === 0 && cookie === '') return null
 				return {
 					storage,
 					cookie,
+					siteUrl: typeof payload.siteUrl === 'string' ? payload.siteUrl : '',
 					savedAt: typeof payload.savedAt === 'string' ? payload.savedAt : '',
 					login: typeof payload.login === 'string' ? payload.login : 'unknown',
 				}
@@ -1405,6 +1456,8 @@ window.__ModuleLoader__.load({
 		 * @returns the guest state as JSON text.
 		 */
 		function readGuestState(element, provider) {
+			const keyPattern = String.raw`token|auth|jwt|session|ticket|login|passport|credential|csrf|xsrf|bearer|cookie|user[_-]?info|user[_-]?id|account|profile|sessionid`
+			const excludePattern = String.raw`reward|reminder|notification|dialog|banner|welcome|accepted_agreement|first_seen|score-consume`
 			// The login kind is page knowledge, not something the host can know:
 			// GLM's Vue store (and the next.site-style `__appKit` used by several
 			// CN sites) exposes whether the resolved user is anonymous. When a site
@@ -1413,7 +1466,9 @@ window.__ModuleLoader__.load({
 			const probe = [
 				'(function () {',
 				' var out = { storage: [], cookie: "", isGuest: null };',
-				' try { for (var i = 0; i < localStorage.length; i += 1) { var k = localStorage.key(i); out.storage.push([k, localStorage.getItem(k)]); } } catch (error) {}',
+				' var re = new RegExp("' + keyPattern + '", "i");',
+				' var skip = new RegExp("' + excludePattern + '", "i");',
+				' try { for (var i = 0; i < localStorage.length && out.storage.length < 64; i += 1) { var k = localStorage.key(i); if (k && re.test(k) && !skip.test(k)) { var v = localStorage.getItem(k); if (typeof v === "string" && v.length <= 262144) out.storage.push([k, v]); } } } catch (error) {}',
 				' try { out.cookie = String(document.cookie || ""); } catch (error) {}',
 				' try {',
 				'  var root = document.querySelector("#app") || document.body;',
@@ -1599,7 +1654,7 @@ window.__ModuleLoader__.load({
 				url = ''
 			}
 			try {
-				const response = await fetch(ROUTES.sessionSave, {
+				const response = await apiFetch(ROUTES.sessionSeal, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({
@@ -1649,7 +1704,7 @@ window.__ModuleLoader__.load({
 			const pair = dshSessionId + '\u0000' + providerId + '\u0000' + conversationRef
 			if (boundPairs.has(pair)) return { ok: 'unchanged', conversationRef }
 			try {
-				const response = await fetch(ROUTES.binding, {
+				const response = await apiFetch(ROUTES.binding, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ dshSessionId, provider: providerId, conversationId: conversationRef }),
@@ -1702,7 +1757,7 @@ window.__ModuleLoader__.load({
 		async function readBinding(dshSessionId, providerId) {
 			if (typeof dshSessionId !== 'string' || dshSessionId === '') return { ok: false }
 			try {
-				const response = await fetch(
+				const response = await apiFetch(
 					ROUTES.binding
 					+ '?sessionId=' + encodeURIComponent(dshSessionId)
 					+ '&provider=' + encodeURIComponent(providerId),
@@ -1726,7 +1781,7 @@ window.__ModuleLoader__.load({
 		async function readBindingsOf(dshSessionId) {
 			if (typeof dshSessionId !== 'string' || dshSessionId === '') return null
 			try {
-				const response = await fetch(
+				const response = await apiFetch(
 					ROUTES.binding + '?sessionId=' + encodeURIComponent(dshSessionId),
 				)
 				if (!response.ok) return null
@@ -1741,7 +1796,7 @@ window.__ModuleLoader__.load({
 		/** @returns `{ owner: string|null }` (empty string = nobody, null = lookup failed). */
 		async function lookupOwner(providerId, ref) {
 			try {
-				const response = await fetch(
+				const response = await apiFetch(
 					ROUTES.binding
 					+ '?provider=' + encodeURIComponent(providerId)
 					+ '&conversationId=' + encodeURIComponent(ref),
@@ -2515,7 +2570,7 @@ window.__ModuleLoader__.load({
 			if (provider === undefined) return { ok: false }
 			const epoch = ctx.epoch
 			try {
-				const response = await fetch(ROUTES.binding, {
+				const response = await apiFetch(ROUTES.binding, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ dshSessionId: ctx.sessionId, provider: providerId, forget: true }),
@@ -4074,7 +4129,7 @@ window.__ModuleLoader__.load({
 				setLoadError('')
 				void (async () => {
 					try {
-						const response = await fetch(
+						const response = await apiFetch(
 							ROUTES.messages
 							+ '?sessionId=' + encodeURIComponent(sessionId)
 							+ (needAdvanced ? '&advanced=1' : ''),

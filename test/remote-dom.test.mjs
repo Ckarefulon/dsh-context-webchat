@@ -57,15 +57,16 @@ async function boot({ clipboard = 'none', execCommand = undefined, open = undefi
   if (provider !== null) storage.setItem('dsh-context-webchat.provider', provider)
   const calls = []
   const fetchStub = async (url, init = {}) => {
-    calls.push({ url: String(url), method: init.method ?? 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body) })
     const u = String(url)
+    if (u.includes('/bootstrap')) return { ok: true, status: 200, json: async () => ({ ok: true, token: 'test-token' }) }
+    calls.push({ url: u, method: init.method ?? 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body) })
     if (u.includes('/binding')) {
       const parsed = new URL(u, 'http://x')
       if ((init.method ?? 'GET') === 'POST') return { ok: true, status: 200, json: async () => ({ ok: true }) }
       if (parsed.searchParams.has('conversationId')) return { ok: true, status: 200, json: async () => ({ ok: true, dshSessionId: null }) }
       return { ok: true, status: 200, json: async () => ({ ok: true, bindings: { deepseek: 'https://chat.deepseek.com/a/chat/s/old' } }) }
     }
-    if (u.includes('/session/restore')) return { ok: true, status: 200, json: async () => ({ ok: true, storage: [], cookie: '', login: 'unknown' }) }
+    if (u.includes('/session/unseal')) return { ok: true, status: 200, json: async () => ({ ok: true, storage: [], cookie: '', login: 'unknown' }) }
     return { ok: true, status: 200, json: async () => fixture }
   }
   let registered
@@ -137,7 +138,7 @@ test('remote page renders the picker with rows, a remote-mode indicator and copy
     assert.equal(labels.includes('action.fill'), false, 'desktop-only send button must not be offered remotely')
     // No desktop guest lease, navigation, or binding write was attempted.
     assert.equal(h.calls.some((c) => c.method === 'POST' && c.url.endsWith('/binding')), false)
-    assert.equal(h.calls.some((c) => c.url.includes('/session/save')), false, 'remote mode must not save guest browser state')
+    assert.equal(h.calls.some((c) => c.url.includes('/session/seal') || c.url.includes('/session/save')), false, 'remote mode must not save guest browser state')
     // Toolbar hides Reload/Unbind which need a live embedded guest.
     const toolbarLabels = [...h.document.querySelectorAll('.dswc-toolbar button')].map((b) => b.textContent.trim())
     assert.equal(toolbarLabels.includes('action.reload'), false)
@@ -218,6 +219,6 @@ test('changing site in remote mode keeps the picker open and does not start a de
     assert.ok(h.document.querySelector('.dswc-picker') !== null)
     assert.equal(h.storage.getItem('dsh-context-webchat.provider'), 'glm-cn')
     // Navigating back to the site creates no webview and issues no bridge calls.
-    assert.equal(h.calls.some((c) => c.method === 'POST' && c.url.includes('/session/save')), false)
+    assert.equal(h.calls.some((c) => c.method === 'POST' && (c.url.includes('/session/seal') || c.url.includes('/session/save'))), false)
   } finally { await h.finish() }
 })

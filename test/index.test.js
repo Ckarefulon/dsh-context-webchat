@@ -4,7 +4,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
@@ -29,8 +29,10 @@ import {
   readBindings,
   readBindingsOf,
   recordBinding,
+  restrictAuthStorage,
   safeProviderId,
   saveGuestSession,
+  setCredentialCipher,
   sessionFile,
   setStateDir,
   stateDir,
@@ -43,11 +45,33 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)))
 let sandbox = ''
 
 before(() => {
-  sandbox = mkdtempSync(join(tmpdir(), 'dsh-context-webchat-'))
+  // Put temporary state inside the workspace when provided, so restricted
+  // Windows sandboxes (which deny writes to %TEMP%) can still run the suite.
+  const base = process.env.DSH_TEST_TMPDIR ?? tmpdir()
+  mkdirSync(base, { recursive: true })
+  try {
+    sandbox = mkdtempSync(join(base, 'dsh-context-webchat-'))
+  } catch {
+    const fallback = join(root, '.test-tmp')
+    mkdirSync(fallback, { recursive: true })
+    sandbox = mkdtempSync(join(fallback, 'dsh-context-webchat-'))
+  }
   setStateDir(sandbox)
+  // In-memory reversible cipher for unit tests (real OS DPAPI/keyring crypto is
+  // exercised separately in security.test.mjs).
+  const prefix = 'test-seal:'
+  setCredentialCipher({
+    scheme: 'test-in-memory-v1',
+    seal: (text) => prefix + Buffer.from(text, 'utf8').toString('base64'),
+    open: (data) => {
+      if (!data.startsWith(prefix)) throw new Error('bad test seal prefix')
+      return Buffer.from(data.slice(prefix.length), 'base64').toString('utf8')
+    },
+  })
 })
 
 after(() => {
+  setCredentialCipher(null)
   rmSync(sandbox, { recursive: true, force: true })
 })
 
@@ -516,8 +540,27 @@ describe('guest session snapshot', () => {
   })
 
   it('drops malformed storage entries', () => {
-    saveGuestSession([['ok', 'v'], ['bad'], 'nope', [1, 2], [null, null]], '')
-    assert.deepEqual(loadGuestSession().storage, [['ok', 'v']])
+    saveGuestSession([['session_token', 'v'], ['session_bad'], 'nope', [1, 2], [null, null]], '', 'malformed-check')
+    assert.deepEqual(loadGuestSession('malformed-check').storage, [['session_token', 'v']])
+  })
+
+  it('persists ciphertext only and keeps non-auth preferences out of storage', () => {
+    saveGuestSession(
+      [['userToken', 'SECRET_TOKEN_123'], ['selected_model', 'glm-4'], ['general_think_mode', '1']],
+      'sid=SECRET_COOKIE_456',
+      'cipher-check',
+      { login: 'account' },
+    )
+    const onDisk = readFileSync(sessionFile('cipher-check'), 'utf8')
+    assert.ok(!onDisk.includes('SECRET_TOKEN_123'), 'token leaked in plaintext on disk')
+    assert.ok(!onDisk.includes('SECRET_COOKIE_456'), 'cookie leaked in plaintext on disk')
+    assert.ok(!onDisk.includes('"storage":'), 'plaintext storage array written to disk')
+    const envelope = JSON.parse(onDisk)
+    assert.equal(envelope.version, 4)
+    assert.equal(typeof envelope.sealed?.data, 'string')
+    const loaded = loadGuestSession('cipher-check')
+    assert.deepEqual(loaded.storage, [['userToken', 'SECRET_TOKEN_123']], 'non-auth preference must not be persisted')
+    assert.equal(loaded.cookie, 'sid=SECRET_COOKIE_456')
   })
 })
 
@@ -557,9 +600,13 @@ describe('classifying login state honestly', () => {
 
   it('reads a version-2 snapshot from a guest as anonymous when its JWTs say so', () => {
     const token = 'h.' + Buffer.from(JSON.stringify({ is_guest: true })).toString('base64url') + '.s'
-    writeFileSync(sessionFile('qwen-cn'), JSON.stringify({ version: 2, provider: 'qwen-cn', storage: [['selected_model', 'q']], cookie: token }), 'utf8')
+    writeFileSync(sessionFile('qwen-cn'), JSON.stringify({ version: 2, provider: 'qwen-cn', storage: [['chatglm_token', token]], cookie: token }), 'utf8')
     const loaded = loadGuestSession('qwen-cn')
     assert.equal(loaded.login, 'anonymous')
+    // Reading migrated the plaintext v2 file into a version-4 sealed file.
+    const afterText = readFileSync(sessionFile('qwen-cn'), 'utf8')
+    assert.ok(!afterText.includes(token), 'legacy plaintext file was not upgraded to ciphertext')
+    assert.equal(JSON.parse(afterText).version, 4)
   })
 })
 

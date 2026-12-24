@@ -21,9 +21,11 @@
  * 3. **Keep each site's login alive across restarts.** The shell hands every
  *    browser guest a **process-lifetime** session partition
  *    (`dsh-sidebar-browser-<uuid>`, no `persist:` prefix, a fresh name every
- *    run), so cookies and site storage die with the app. This half stores each
- *    guest's `localStorage` and `document.cookie`, captured by the browser half,
- *    in one snapshot per provider, and hands them back on the next run.
+ *    run), so cookies and site storage die with the app. This half stores a
+ *    restricted auth-only subset of the guest's `localStorage` plus
+ *    `document.cookie`, captured by the browser half, encrypted with the
+ *    operating system's credential store (Windows DPAPI, macOS Keychain or
+ *    libsecret via `secret-tool`) in one snapshot per provider.
  *
  *    Note the honest limit: this Host runs as a plain Node child process
  *    (`ELECTRON_RUN_AS_NODE=1`), *not* inside Electron, so it cannot reach
@@ -38,24 +40,69 @@
  * No agent tools, no model calls, no outbound network of its own.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 /** Stable cordis plugin name. */
 export const name = 'context-webchat'
 
-/** The web server is the only service this plugin needs. */
+/**
+ * Services required before loading.
+ *
+ * `connection` is deliberately NOT listed here as a static requirement: the
+ * routes mount on `connection.fetch` inside a late-binding `ctx.inject`
+ * callback, and every handler fails closed (401/403) when `connection` is
+ * absent. Listing only `webServer` keeps the plugin loadable long enough to
+ * mount, never enough to expose credentials without DSH admission.
+ */
 export const inject = ['webServer']
 
-/** Route family; the browser half spells the same paths. */
+/** Header carrying the per-process route token issued to the panel. */
+export const ROUTE_TOKEN_HEADER = 'x-dsh-context-webchat-token'
+
+/** Route table entry for fetching the per-process route token (itself gated by DSH admission). */
+export const BOOTSTRAP_ROUTE = '/api/dsh-context-webchat/bootstrap'
+
+/**
+ * Route family; the browser half spells the same paths.
+ *
+ * Never contains the old `session/restore` or `session/save` endpoints.
+ * The restore equivalent is `session/unseal` (POST, DSH-authenticated plus the
+ * per-process route token); sealing is `session/seal` (POST).
+ */
 export const ROUTES = {
+  bootstrap: BOOTSTRAP_ROUTE,
   state: '/api/dsh-context-webchat/state',
   messages: '/api/dsh-context-webchat/messages',
   binding: '/api/dsh-context-webchat/binding',
-  sessionRestore: '/api/dsh-context-webchat/session/restore',
-  sessionSave: '/api/dsh-context-webchat/session/save',
   diag: '/api/dsh-context-webchat/diag',
+  sessionSeal: '/api/dsh-context-webchat/session/seal',
+  sessionUnseal: '/api/dsh-context-webchat/session/unseal',
+}
+
+/** Routes registered on the HTTP surface. */
+export const HTTP_ROUTES = [
+  ROUTES.bootstrap,
+  ROUTES.state,
+  ROUTES.messages,
+  ROUTES.binding,
+  ROUTES.diag,
+  ROUTES.sessionSeal,
+  ROUTES.sessionUnseal,
+]
+
+/** Methods permitted on each HTTP route. Writes never accept GET. */
+export const ROUTE_METHODS = {
+  [ROUTES.bootstrap]: ['GET'],
+  [ROUTES.state]: ['GET'],
+  [ROUTES.messages]: ['GET'],
+  [ROUTES.binding]: ['GET', 'POST'],
+  [ROUTES.diag]: ['GET', 'POST'],
+  [ROUTES.sessionSeal]: ['POST'],
+  [ROUTES.sessionUnseal]: ['POST'],
 }
 
 /**
@@ -148,10 +195,18 @@ export function readJsonFile(file) {
  */
 export function writeJsonFile(file, value) {
   const dir = dirname(file)
-  mkdirSync(dir, { recursive: true })
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
   const temporary = `${file}.${process.pid}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
   renameSync(temporary, file)
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(file, 0o600)
+      chmodSync(dir, 0o700)
+    } catch {
+      // Best-effort permission tightening (e.g. read-only mount).
+    }
+  }
 }
 
 //#region message extraction
@@ -1104,101 +1159,505 @@ export function normalizeLoginKind(value) {
   return value === 'account' || value === 'anonymous' || value === 'unknown' ? value : ''
 }
 
+//#region credential encryption at rest (issue #1)
+
+/** Current on-disk snapshot version. v4 always stores only a sealed ciphertext blob. */
+export const SEALED_SESSION_VERSION = 4
+
+/** Maximum number of localStorage entries persisted per provider. */
+const MAX_AUTH_STORAGE_ENTRIES = 64
+/** Maximum single localStorage value persisted. */
+const MAX_AUTH_STORAGE_VALUE_BYTES = 256 * 1024
+/** Maximum total JSON size inside a sealed snapshot. */
+const MAX_SEALED_PAYLOAD_BYTES = 4 * 1024 * 1024
+
 /**
- * Persist one guest's own storage and cookie string.
- *
- * This is an honest snapshot, not a login claim. A page that only reports
- * itself anonymous is still stored (its preferences and guest conversation
- * may be useful during this run) but marked `anonymous`/`trusted:false` so
- * the UI can say so. An explicit anonymous snapshot must never replace one
- * recorded as a real account: that is how a working login was silently
- * downgraded to a guest session. Unknown never overrides account either.
- * @param storage - `[key, value]` pairs from the guest's localStorage.
- * @param cookie - the guest's `document.cookie`.
- * @param provider - provider id; defaults to DeepSeek for the legacy route.
- * @param info - optional `{ login, trusted, siteUrl, userAgent }` observed by
- *   the saver. `login` without a value falls back to token inspection.
- * @returns the snapshot that is effective after the call (`kept:true` when an
- *   existing account snapshot was protected).
+ * Keys that can hold an authentication credential, session handle or account
+ * identity. Ordinary preferences, theme flags and cached page payloads are not
+ * credentials and are never persisted.
+ * @param key - localStorage key.
+ * @returns true when the key is auth-relevant.
  */
-export function saveGuestSession(storage, cookie, provider = 'deepseek', info = {}) {
-  const id = safeProviderId(provider) || 'deepseek'
-  const pairs = Array.isArray(storage)
-    ? storage.filter((pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string')
-    : []
-  const cookieText = typeof cookie === 'string' ? cookie : ''
-  const inspected = classifyGuestState(pairs, cookieText)
-  const reported = normalizeLoginKind(info?.login)
-  // Explicit page state wins; a token inspection can only downgrade an
-  // "account" guess to anonymous, never promote anonymous to account.
-  let login = reported || inspected
-  if (reported === 'account' && inspected === 'anonymous') login = 'anonymous'
-  if (reported === 'unknown') login = inspected
-  if (pairs.length === 0 && cookieText === '') login = 'unknown'
-  const trusted = login === 'account'
-  const snapshot = {
-    version: 3,
-    provider: id,
-    savedAt: new Date().toISOString(),
-    login,
-    trusted,
-    storage: pairs,
-    cookie: cookieText,
-    // Non-secret provenance, useful to tell which page/UA the state belongs to.
-    siteUrl: typeof info?.siteUrl === 'string' ? info.siteUrl : '',
-    userAgent: typeof info?.userAgent === 'string' ? info.userAgent : '',
-    cookies: { readable: cookieText !== '', httpOnly: 'not-visible-to-page' },
-  }
-  const previous = loadGuestSession(id)
-  if (previous !== null && previous.login === 'account' && snapshot.login !== 'account') {
-    return { ...previous, kept: true, attemptedLogin: snapshot.login }
-  }
-  writeJsonFile(sessionFile(id), snapshot)
-  return snapshot
+export function isAuthStorageKey(key) {
+  if (typeof key !== 'string' || key === '') return false
+  // Exclude site UI counter flags such as `daily-login-reward-score:...` even
+  // though they contain the word "login".
+  if (/reward|reminder|notification|dialog|banner|welcome|accepted_agreement|first_seen|score-consume/i.test(key)) return false
+  return /token|auth|jwt|session|ticket|login|passport|credential|csrf|xsrf|bearer|cookie|user[_-]?info|user[_-]?id|account|profile|sessionid/i.test(key)
 }
 
 /**
- * @param provider - provider id; defaults to DeepSeek for the legacy route.
- * @returns the stored guest state, or null when nothing usable is saved.
+ * Keep only auth-relevant `[key, value]` string pairs, bounded in count and size.
+ * @param storage - raw storage pairs.
+ * @returns restricted pairs.
  */
-export function loadGuestSession(provider = 'deepseek') {
-  let file = sessionFile(provider)
-  if (!existsSync(file) && (safeProviderId(provider) || 'deepseek') === 'deepseek'
-    && stateDirOverride === null) {
-    // One release of the rename: the old single snapshot was DeepSeek's.
-    const legacy = join(legacyStateDir(), 'session.json')
-    if (existsSync(legacy)) file = legacy
+export function restrictAuthStorage(storage) {
+  if (!Array.isArray(storage)) return []
+  const out = []
+  const seen = new Set()
+  for (const pair of storage) {
+    if (out.length >= MAX_AUTH_STORAGE_ENTRIES) break
+    if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') continue
+    if (!isAuthStorageKey(pair[0]) || seen.has(pair[0])) continue
+    if (Buffer.byteLength(pair[1], 'utf8') > MAX_AUTH_STORAGE_VALUE_BYTES) continue
+    seen.add(pair[0])
+    out.push([pair[0], pair[1]])
   }
-  const snapshot = readJsonFile(file)
-  if (snapshot === null) return null
-  // Snapshots are credentials, but they are also read back from disk where an
-  // older or hand-edited file may hold malformed pairs. Normalise on read too,
-  // so a bad row can never reach `writeGuestState` as a non-string key.
-  const storage = Array.isArray(snapshot.storage)
-    ? snapshot.storage.filter(
-      (pair) => Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string',
-    )
-    : []
-  const cookie = typeof snapshot.cookie === 'string' ? snapshot.cookie : ''
+  return out
+}
+
+/** Fixed application entropy for Windows DPAPI (CurrentUser scope is the user boundary). */
+const DPAPI_ENTROPY_B64 = createHash('sha256').update('dsh-context-webchat/session-seal/v4').digest('base64')
+const KEYRING_SERVICE = 'dsh-context-webchat'
+const KEYRING_ACCOUNT = 'session-key-v4'
+
+/** @type {string|null} Cached AES key hex from Keychain / secret-tool (in memory only). */
+let cachedVaultKeyHex = null
+/** True once the platform keyring binary failed, so a 30s timer does not respawn it. */
+let keyringUnavailable = false
+
+/**
+ * Run an external command with its payload on stdin (never on argv, so process
+ * listings never see plaintext tokens). Throws on non-zero exit or timeout.
+ * @param command - executable name.
+ * @param args - arguments.
+ * @param input - stdin text.
+ * @returns trimmed stdout.
+ */
+function runTool(command, args, input = '') {
+  const result = spawnSync(command, args, {
+    input,
+    encoding: 'utf8',
+    timeout: 15000,
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  })
+  if (result.error !== undefined && result.error !== null) {
+    throw new Error(`${command} unavailable: ${result.error.message}`)
+  }
+  if (result.status !== 0) {
+    const detail = String(result.stderr ?? '').trim().slice(0, 200)
+    throw new Error(`${command} exited ${String(result.status)}${detail === '' ? '' : `: ${detail}`}`)
+  }
+  return String(result.stdout ?? '').trim()
+}
+
+/** @param body - PowerShell body without outer wrapper. @param input - stdin text. */
+function runPowerShellDpapi(method, input) {
+  const body = [
+    'Add-Type -AssemblyName System.Security',
+    '$b = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+    `$e = [Convert]::FromBase64String("${DPAPI_ENTROPY_B64}")`,
+    `$r = [System.Security.Cryptography.ProtectedData]::${method}($b, $e, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)`,
+    '[Console]::Out.Write([Convert]::ToBase64String($r))',
+  ].join('; ')
+  const script = `[Console]::OutputEncoding = [Text.Encoding]::ASCII; $ErrorActionPreference = "Stop"; try { ${body} } catch { [Console]::Error.Write($_.Exception.Message); exit 1 }`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const out = runTool('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded,
+  ], input)
+  if (!/^[A-Za-z0-9+/=]+$/.test(out)) throw new Error('DPAPI returned a non-base64 result')
+  return out
+}
+
+/** Read (or create) the AES-256 key stored in macOS Keychain or Linux secret-tool. */
+function vaultKeyHex() {
+  if (cachedVaultKeyHex !== null) return cachedVaultKeyHex
+  if (keyringUnavailable) throw new Error('OS keyring is unavailable on this host')
+  try {
+    if (process.platform === 'darwin') {
+      try {
+        const existing = runTool('security', [
+          'find-generic-password', '-s', KEYRING_SERVICE, '-a', KEYRING_ACCOUNT, '-w',
+        ])
+        if (/^[0-9a-f]{64}$/i.test(existing)) {
+          cachedVaultKeyHex = existing.toLowerCase()
+          return cachedVaultKeyHex
+        }
+      } catch {
+        // Not found yet; create it below.
+      }
+      const fresh = randomBytes(32).toString('hex')
+      runTool('security', [
+        'add-generic-password', '-U', '-s', KEYRING_SERVICE, '-a', KEYRING_ACCOUNT, '-w', fresh,
+      ])
+      cachedVaultKeyHex = fresh
+      return cachedVaultKeyHex
+    }
+    // Linux / other POSIX desktops with libsecret's secret-tool.
+    try {
+      const existing = runTool('secret-tool', ['lookup', 'application', KEYRING_SERVICE, 'purpose', KEYRING_ACCOUNT])
+      if (/^[0-9a-f]{64}$/i.test(existing)) {
+        cachedVaultKeyHex = existing.toLowerCase()
+        return cachedVaultKeyHex
+      }
+    } catch {
+      // Not found yet; store below via stdin.
+    }
+    const fresh = randomBytes(32).toString('hex')
+    runTool('secret-tool', [
+      'store', '--label=DSH Context WebChat session key',
+      'application', KEYRING_SERVICE, 'purpose', KEYRING_ACCOUNT,
+    ], fresh)
+    cachedVaultKeyHex = fresh
+    return cachedVaultKeyHex
+  } catch (error) {
+    keyringUnavailable = true
+    throw error
+  }
+}
+
+/** Build the real OS-backed cipher for this platform. */
+function createOsCredentialCipher() {
+  if (process.platform === 'win32') {
+    return {
+      scheme: 'dpapi-current-user-v1',
+      seal: (plainText) => runPowerShellDpapi('Protect', Buffer.from(plainText, 'utf8').toString('base64')),
+      open: (cipherTextB64) => {
+        const out = runPowerShellDpapi('Unprotect', cipherTextB64)
+        return Buffer.from(out, 'base64').toString('utf8')
+      },
+    }
+  }
+  const scheme = process.platform === 'darwin' ? 'keychain-aes256gcm-v1' : 'secret-tool-aes256gcm-v1'
+  return {
+    scheme,
+    seal: (plainText) => {
+      const key = Buffer.from(vaultKeyHex(), 'hex')
+      const iv = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()])
+      return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64')
+    },
+    open: (cipherTextB64) => {
+      const key = Buffer.from(vaultKeyHex(), 'hex')
+      const blob = Buffer.from(cipherTextB64, 'base64')
+      if (blob.length < 29) throw new Error('sealed snapshot blob is too short')
+      const iv = blob.subarray(0, 12)
+      const tag = blob.subarray(12, 28)
+      const encrypted = blob.subarray(28)
+      const decipher = createDecipheriv('aes-256-gcm', key, iv)
+      decipher.setAuthTag(tag)
+      return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8')
+    },
+  }
+}
+
+/** @type {{ scheme: string, seal: (s: string) => string, open: (s: string) => string }|null} */
+let activeCipher = null
+/** Test-only override; production callers leave it null. */
+let cipherOverride = null
+
+/**
+ * Replace the snapshot cipher (tests only). Passing null restores OS crypto and
+ * clears cached keyring state.
+ * @param cipher - `{ scheme, seal, open }` or null.
+ */
+export function setCredentialCipher(cipher) {
+  cipherOverride = cipher
+  activeCipher = null
+  cachedVaultKeyHex = null
+  keyringUnavailable = false
+}
+
+/** @returns the active credential cipher, creating the OS one on first use. */
+export function credentialCipher() {
+  if (cipherOverride !== null) return cipherOverride
+  if (activeCipher === null) activeCipher = createOsCredentialCipher()
+  return activeCipher
+}
+
+//#endregion
+
+function cleanSiteUrl(value) {
+  if (typeof value !== 'string' || value === '') return ''
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    return url.href.slice(0, 2048)
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Write one provider's snapshot in version-4 sealed form (ciphertext only on disk).
+ * @param file - destination path.
+ * @param meta - `{ provider, savedAt, login, trusted }`.
+ * @param payload - `{ storage, cookie, siteUrl, userAgent, cookies }` to encrypt.
+ * @returns the written envelope.
+ */
+function writeSealedSnapshot(file, meta, payload) {
+  const cipher = credentialCipher()
+  const plainText = JSON.stringify(payload)
+  if (Buffer.byteLength(plainText, 'utf8') > MAX_SEALED_PAYLOAD_BYTES) {
+    throw new Error('snapshot exceeds the maximum sealed size')
+  }
+  const data = cipher.seal(plainText)
+  const envelope = {
+    version: SEALED_SESSION_VERSION,
+    provider: meta.provider,
+    savedAt: meta.savedAt,
+    login: meta.login,
+    trusted: meta.trusted === true,
+    hasCookie: typeof payload.cookie === 'string' && payload.cookie !== '',
+    sealed: { scheme: cipher.scheme, data },
+  }
+  writeJsonFile(file, envelope)
+  return envelope
+}
+
+/**
+ * Convert a stored snapshot (sealed v4 or legacy plaintext v2/v3) into its
+ * unsealed in-memory representation. Plaintext on disk is never returned for
+ * storage, and legacy plaintext files are re-sealed immediately when possible.
+ * @param snapshot - parsed JSON from disk.
+ * @param fallbackProvider - provider id when the file omits it.
+ * @param file - source file path (used to upgrade legacy plaintext in place).
+ * @returns `{ result, plaintextOnDisk, migrated }` or null when unreadable/unusable.
+ */
+function decodeStoredSnapshot(snapshot, fallbackProvider, file) {
+  const fallback = safeProviderId(fallbackProvider) || 'deepseek'
+  const provider = safeProviderId(snapshot.provider) || fallback
+  const savedAt = typeof snapshot.savedAt === 'string' ? snapshot.savedAt : null
+  const isSealed = snapshot.sealed !== null && typeof snapshot.sealed === 'object'
+    && typeof snapshot.sealed.data === 'string'
+
+  let rawStorage = []
+  let rawCookie = ''
+  let siteUrl = ''
+  let userAgent = ''
+  let cookiesMeta = null
+
+  if (isSealed) {
+    try {
+      // Verify the snapshot's recorded scheme matches this host's cipher
+      // family (never try to DPAPI-decrypt an AES/keyring blob or vice versa).
+      const expectedScheme = credentialCipher().scheme
+      if (typeof snapshot.sealed.scheme === 'string' && snapshot.sealed.scheme !== expectedScheme) return null
+      const plainText = credentialCipher().open(snapshot.sealed.data)
+      const inner = JSON.parse(plainText)
+      if (inner === null || typeof inner !== 'object') return null
+      rawStorage = Array.isArray(inner.storage) ? inner.storage : []
+      rawCookie = typeof inner.cookie === 'string' ? inner.cookie : ''
+      siteUrl = typeof inner.siteUrl === 'string' ? inner.siteUrl : ''
+      userAgent = typeof inner.userAgent === 'string' ? inner.userAgent : ''
+      cookiesMeta = inner.cookies ?? null
+    } catch {
+      // Encrypted under another OS user / keyring entry, or corrupted.
+      return null
+    }
+  } else if (Array.isArray(snapshot.storage) || typeof snapshot.cookie === 'string') {
+    rawStorage = Array.isArray(snapshot.storage) ? snapshot.storage : []
+    rawCookie = typeof snapshot.cookie === 'string' ? snapshot.cookie : ''
+    siteUrl = typeof snapshot.siteUrl === 'string' ? snapshot.siteUrl : ''
+    userAgent = typeof snapshot.userAgent === 'string' ? snapshot.userAgent : ''
+    cookiesMeta = snapshot.cookies ?? null
+  } else {
+    return null
+  }
+
+  const storage = restrictAuthStorage(rawStorage)
+  const cookie = rawCookie.slice(0, MAX_AUTH_STORAGE_VALUE_BYTES)
   if (storage.length === 0 && cookie === '') return null
-  // Version 2 snapshots are login state from older releases. None of them
-  // carries a verified login kind, so be honest: inspect what can be inspected
-  // and keep the rest as `unknown` instead of showing a green "logged in".
   const savedLogin = normalizeLoginKind(snapshot.login)
   const login = savedLogin || classifyGuestState(storage, cookie)
   const result = {
     storage,
     cookie,
-    version: typeof snapshot.version === 'number' ? snapshot.version : 2,
-    provider: typeof snapshot.provider === 'string' ? snapshot.provider : safeProviderId(provider) || 'deepseek',
-    savedAt: typeof snapshot.savedAt === 'string' ? snapshot.savedAt : null,
+    version: SEALED_SESSION_VERSION,
+    provider,
+    savedAt,
     login,
     trusted: snapshot.trusted === true && login === 'account',
+    cookies: cookiesMeta ?? { readable: cookie !== '', httpOnly: 'not-visible-to-page' },
   }
-  if (typeof snapshot.siteUrl === 'string' && snapshot.siteUrl !== '') result.siteUrl = snapshot.siteUrl
-  if (typeof snapshot.userAgent === 'string' && snapshot.userAgent !== '') result.userAgent = snapshot.userAgent
-  if (snapshot.cookies !== undefined && snapshot.cookies !== null) result.cookies = snapshot.cookies
-  return result
+  const cleanUrl = cleanSiteUrl(siteUrl)
+  if (cleanUrl !== '') result.siteUrl = cleanUrl
+  if (typeof userAgent === 'string' && userAgent !== '') result.userAgent = userAgent.slice(0, 512)
+
+  if (!isSealed) {
+    // One-time migration of pre-v4 plaintext files. Never write plaintext back.
+    try {
+      writeSealedSnapshot(file, result, {
+        storage,
+        cookie,
+        siteUrl: result.siteUrl ?? '',
+        userAgent: result.userAgent ?? '',
+        cookies: result.cookies,
+      })
+      return { result, plaintextOnDisk: false, migrated: true }
+    } catch {
+      return { result, plaintextOnDisk: true, migrated: false }
+    }
+  }
+  return { result, plaintextOnDisk: false, migrated: false }
+}
+
+/**
+ * Persist one guest's auth state encrypted at rest via the OS credential store.
+ *
+ * Never falls back to plaintext: if the OS credential store is unavailable the
+ * write throws and any pre-existing sealed snapshot is left intact. An explicit
+ * anonymous snapshot never overwrites one recorded as an account login.
+ * @param storage - `[key, value]` pairs from the guest's localStorage.
+ * @param cookie - the guest's `document.cookie`.
+ * @param provider - provider id; defaults to DeepSeek for legacy callers.
+ * @param info - optional `{ login, siteUrl, userAgent }` observed by the saver.
+ * @returns the effective snapshot (`kept:true` when an account snapshot was protected).
+ */
+export function saveGuestSession(storage, cookie, provider = 'deepseek', info = {}) {
+  const id = safeProviderId(provider) || 'deepseek'
+  const pairs = restrictAuthStorage(storage)
+  const cookieText = typeof cookie === 'string' ? cookie.slice(0, MAX_AUTH_STORAGE_VALUE_BYTES) : ''
+  const inspected = classifyGuestState(pairs, cookieText)
+  const reported = normalizeLoginKind(info?.login)
+  let login = reported || inspected
+  if (reported === 'account' && inspected === 'anonymous') login = 'anonymous'
+  if (reported === 'unknown') login = inspected
+  if (pairs.length === 0 && cookieText === '') login = 'unknown'
+  const trusted = login === 'account'
+  const previous = loadGuestSession(id)
+  if (previous !== null && previous.login === 'account' && login !== 'account') {
+    return { ...previous, kept: true, attemptedLogin: login }
+  }
+  const payload = {
+    storage: pairs,
+    cookie: cookieText,
+    siteUrl: cleanSiteUrl(info?.siteUrl),
+    userAgent: typeof info?.userAgent === 'string' ? info.userAgent.slice(0, 512) : '',
+    cookies: { readable: cookieText !== '', httpOnly: 'not-visible-to-page' },
+  }
+  const envelope = writeSealedSnapshot(sessionFile(id), {
+    provider: id,
+    savedAt: new Date().toISOString(),
+    login,
+    trusted,
+  }, payload)
+  return {
+    storage: pairs,
+    cookie: cookieText,
+    version: envelope.version,
+    provider: id,
+    savedAt: envelope.savedAt,
+    login: envelope.login,
+    trusted: envelope.trusted,
+    cookies: payload.cookies,
+  }
+}
+
+/**
+ * Read one provider's saved guest state (decrypted in-process only).
+ *
+ * Never served as a general HTTP endpoint. Legacy plaintext snapshots found on
+ * disk are upgraded to version-4 ciphertext immediately; the pre-rename
+ * `session.json` is migrated into this plugin's state dir and its plaintext
+ * copy removed once the encrypted copy round-trips.
+ * @param provider - provider id; defaults to DeepSeek.
+ * @returns the in-memory guest state, or null when nothing usable is saved.
+ */
+export function loadGuestSession(provider = 'deepseek') {
+  const id = safeProviderId(provider) || 'deepseek'
+  const file = sessionFile(id)
+  if (existsSync(file)) {
+    const decoded = decodeStoredSnapshot(readJsonFile(file), id, file)
+    return decoded?.result ?? null
+  }
+  if (id === 'deepseek' && stateDirOverride === null) {
+    migrateLegacyDeepSeekSnapshot()
+    if (existsSync(file)) {
+      const decoded = decodeStoredSnapshot(readJsonFile(file), id, file)
+      return decoded?.result ?? null
+    }
+  }
+  return null
+}
+
+/** Migrate the pre-rename `legacyStateDir()/session.json` into sealed v4, then unlink plaintext. */
+function migrateLegacyDeepSeekSnapshot() {
+  const legacyFile = join(legacyStateDir(), 'session.json')
+  if (!existsSync(legacyFile)) return false
+  const raw = readJsonFile(legacyFile)
+  if (raw === null) return false
+  const isSealed = raw.sealed !== null && typeof raw.sealed === 'object'
+  const target = sessionFile('deepseek')
+  if (isSealed) {
+    // Already in the new format; just move it to the current state dir.
+    try {
+      writeFileSync(target, readFileSync(legacyFile, 'utf8'), { encoding: 'utf8', mode: 0o600 })
+      unlinkSync(legacyFile)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const pairs = restrictAuthStorage(raw.storage)
+  const cookie = typeof raw.cookie === 'string' ? raw.cookie.slice(0, MAX_AUTH_STORAGE_VALUE_BYTES) : ''
+  if (pairs.length === 0 && cookie === '') {
+    try { unlinkSync(legacyFile) } catch {}
+    return false
+  }
+  const login = normalizeLoginKind(raw.login) || classifyGuestState(pairs, cookie)
+  try {
+    writeSealedSnapshot(target, {
+      provider: 'deepseek',
+      savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
+      login,
+      trusted: raw.trusted === true && login === 'account',
+    }, {
+      storage: pairs,
+      cookie,
+      siteUrl: cleanSiteUrl(raw.siteUrl),
+      userAgent: typeof raw.userAgent === 'string' ? raw.userAgent.slice(0, 512) : '',
+      cookies: raw.cookies ?? { readable: cookie !== '', httpOnly: 'not-visible-to-page' },
+    })
+    unlinkSync(legacyFile)
+    return true
+  } catch {
+    // Never remove the source unless the encrypted replacement landed.
+    return false
+  }
+}
+
+/**
+ * Migrate every plaintext snapshot in `sessions/` (and the pre-rename legacy
+ * DeepSeek snapshot) to version-4 ciphertext on startup.
+ * @returns `{ migrated: string[], failed: string[] }`.
+ */
+export function migratePlaintextSessions() {
+  const migrated = []
+  const failed = []
+  if (stateDirOverride === null) {
+    try {
+      if (migrateLegacyDeepSeekSnapshot()) migrated.push('deepseek(legacy)')
+    } catch {
+      failed.push('deepseek(legacy)')
+    }
+  }
+  const dir = join(stateDir(), 'sessions')
+  if (existsSync(dir)) {
+    let names = []
+    try {
+      names = readdirSync(dir).filter((name) => name.endsWith('.json'))
+    } catch {
+      names = []
+    }
+    for (const name of names) {
+      const id = name.slice(0, -'.json'.length)
+      if (safeProviderId(id) !== id) continue
+      try {
+        const raw = readJsonFile(join(dir, name))
+        if (raw === null) continue
+        const decoded = decodeStoredSnapshot(raw, id, join(dir, name))
+        if (decoded?.migrated === true) migrated.push(id)
+        else if (decoded?.plaintextOnDisk === true) failed.push(id)
+      } catch {
+        failed.push(id)
+      }
+    }
+  }
+  if (stateDirOverride === null) loadGuestSession('deepseek')
+  return { migrated, failed }
 }
 
 //#endregion
@@ -1478,195 +1937,566 @@ export function savedSessionProviders() {
   }
 }
 
+//#region HTTP admission fence
+
 /**
- * Register this plugin's routes.
- * @param ctx - Host context carrying `webServer`.
+ * Per-process random token minted when `apply` runs. Write routes require it in
+ * addition to DSH's own admission check (defence in depth against confused
+ * deputies); it is handed out only by the authenticated `/bootstrap` route.
  */
-export function apply(ctx) {
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.state,
-    handler: (req, res) => {
-      json(res, 200, {
+let processRouteToken = ''
+
+/** Current per-process route token (used by tests that construct requests). */
+export function currentRouteToken() {
+  if (processRouteToken === '') processRouteToken = randomBytes(32).toString('base64url')
+  return processRouteToken
+}
+
+function readHeader(source, name) {
+  if (source == null) return undefined
+  const headers = source.headers
+  if (headers === undefined || headers === null) return undefined
+  if (typeof headers.get === 'function') return headers.get(name) ?? undefined
+  if (headers instanceof Map) return headers.get(name) ?? undefined
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) {
+      return Array.isArray(value) ? value[0] : typeof value === 'string' ? value : undefined
+    }
+  }
+  return undefined
+}
+
+function requestMethod(source) {
+  return String(source?.method ?? 'GET').toUpperCase()
+}
+
+function safeStatusCode(value) {
+  return Number.isInteger(value) && value >= 100 && value < 600 ? value : 403
+}
+
+/**
+ * Structural Host/Origin/Source-IP fence mirroring DSH's own `isTrustedApiRequest`
+ * plus loopback peer-IP and Fetch-Metadata checks.
+ *
+ * Applied on **every** request, even one that arrived via `connection.fetch`
+ * (defence in depth if a deployment disables DSH's own source fence), and on its
+ * own when `connection` is missing (which fails closed anyway).
+ * @param source - `{ headers, method, url, socket? }` or Fetch `Request`.
+ * @param ctx - Host context (reads `webServer` bind host/protocol when present).
+ * @returns HTTP status to reject with, or undefined when structurally trusted.
+ */
+export function sourceFenceStatus(source, ctx) {
+  const host = readHeader(source, 'host')
+  if (typeof host !== 'string' || host.trim() === '') return 403
+  const protocol = ctx?.get?.('webServer', false)?.protocol === 'https:' ? 'https:' : 'http:'
+  let hostUrl
+  try {
+    hostUrl = new URL(`${protocol}//${host}`)
+  } catch {
+    return 403
+  }
+  const hostname = hostUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const loopbackName = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1'
+    || (hostname.startsWith('127.') && /^\d+(\.\d+){3}$/.test(hostname))
+  if (!loopbackName) {
+    const bindHost = ctx?.get?.('webServer', false)?.host
+    if (typeof bindHost !== 'string' || bindHost === '' || hostname !== bindHost.replace(/^\[|\]$/g, '').toLowerCase()) {
+      return 403
+    }
+  }
+
+  const remoteAddress = source?.socket?.remoteAddress
+  if (typeof remoteAddress === 'string' && remoteAddress !== '') {
+    const ip = remoteAddress.replace(/^::ffff:/i, '')
+    if (ip !== '127.0.0.1' && ip !== '::1' && !ip.startsWith('127.')) return 403
+  }
+
+  if (readHeader(source, 'sec-fetch-site') === 'cross-site') return 403
+  const origin = readHeader(source, 'origin')
+  if (origin !== undefined && origin !== '') {
+    try {
+      const originUrl = new URL(origin)
+      if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return 403
+      if (originUrl.host !== hostUrl.host) return 403
+    } catch {
+      return 403
+    }
+  }
+  return undefined
+}
+
+/**
+ * DSH Connection admission (`connection.admit`, falling back to the pre-0.3
+ * `connection.requestRejection`). Fails closed when `connection` is absent or throws.
+ * @param ctx - Host context.
+ * @param source - request facts (`{ headers, method, url }` or Fetch `Request`).
+ * @returns `{ status, peer }` — status undefined means admitted.
+ */
+export function connectionAdmission(ctx, source) {
+  const connection = ctx?.get?.('connection', false) ?? ctx?.connection
+  if (connection === undefined || connection === null) {
+    return { status: 503, peer: undefined }
+  }
+  const facts = {
+    headers: source.headers,
+    method: requestMethod(source),
+    url: typeof source.url === 'string' ? source.url : source.url?.href ?? '',
+  }
+  try {
+    if (typeof connection.admit === 'function') {
+      const result = connection.admit(facts)
+      if (result === undefined || result === null) return { status: 503, peer: undefined }
+      if (typeof result === 'number') return { status: safeStatusCode(result), peer: undefined }
+      if ('rejection' in result && result.rejection !== undefined) {
+        return { status: safeStatusCode(result.rejection), peer: undefined }
+      }
+      if ('peer' in result && result.peer !== undefined) return { status: undefined, peer: result.peer }
+      // Some admit stubs return `{ principal }` only.
+      if ('principal' in result) return { status: undefined, peer: result }
+      return { status: 401, peer: undefined }
+    }
+    if (typeof connection.requestRejection === 'function') {
+      const status = connection.requestRejection(facts)
+      if (status === undefined || status === null || status === false || status === 0) {
+        return { status: undefined, peer: undefined }
+      }
+      return { status: safeStatusCode(Number(status)), peer: undefined }
+    }
+    return { status: 503, peer: undefined }
+  } catch {
+    return { status: 503, peer: undefined }
+  }
+}
+
+/**
+ * Full request admission used by every route (both via `connection.fetch` and
+ * via the legacy `webServer.register` carrier).
+ *
+ * Order:
+ *   1. structural Host / Origin / Sec-Fetch-Site / loopback peer check (403);
+ *   2. per-process route token on writes & `session/unseal` (403, checked
+ *      before expensive admission work and always timing-safe);
+ *   3. DSH `connection` admission (401/403), fail-closed when unavailable.
+ * @param ctx - Host context.
+ * @param source - request facts or Fetch `Request`.
+ * @param options - `{ write: boolean, tokenRequired: boolean, admitted?: { peer?: object } }`.
+ * @returns HTTP rejection status, or undefined when allowed.
+ */
+export function routeRejectionStatus(ctx, source, options = {}) {
+  const fence = sourceFenceStatus(source, ctx)
+  if (fence !== undefined) return fence
+
+  const needsToken = requestMethod(source) !== 'GET' && (options.tokenRequired === true || options.write === true)
+  if (needsToken) {
+    const presented = readHeader(source, ROUTE_TOKEN_HEADER)
+    const expected = currentRouteToken()
+    if (typeof presented !== 'string' || presented.length !== expected.length || expected.length === 0
+      || !timingSafeEqual(Buffer.from(presented, 'utf8'), Buffer.from(expected, 'utf8'))) {
+      return 403
+    }
+  }
+
+  if (options.admitted !== undefined && options.admitted !== null) {
+    if (options.admitted.peer !== undefined || options.admitted.principal !== undefined) return undefined
+    // Explicitly trusted carrier still must pass DSH admission below.
+  }
+
+  // Every handler checks DSH admission itself, whether mounted on
+  // `connection.fetch` or directly on `webServer`: if a test, a tool, or a
+  // future `connection.fetch` change ever dispatches without the outer
+  // `/api` guard, `connection.admit(request)` still runs (401/403). When
+  // `connection` is absent this fails closed with 503.
+  const admission = connectionAdmission(ctx, source)
+  return admission.status
+}
+
+async function readRequestJson(source) {
+  // Fetch Request (connection.fetch carrier).
+  if (typeof source.json === 'function' && source.headers !== undefined && source.socket === undefined) {
+    try {
+      const body = await source.json()
+      return body !== null && typeof body === 'object' ? body : null
+    } catch {
+      return null
+    }
+  }
+  return readJsonBody(source)
+}
+
+function fetchJson(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...extraHeaders,
+    },
+  })
+}
+
+//#endregion
+
+/**
+ * Business handlers shared by the `connection.fetch` and `webServer` carriers.
+ * None of them performs admission — callers MUST pass admission first.
+ * @param ctx - Host context.
+ * @param routePath - route path.
+ * @param source - request facts / Fetch Request.
+ * @returns `{ status, body }`.
+ */
+async function handleAdmitted(ctx, routePath, source) {
+  const method = requestMethod(source)
+  if (routePath === ROUTES.bootstrap) {
+    return { status: 200, body: { ok: true, token: currentRouteToken(), scheme: credentialCipher().scheme } }
+  }
+  if (routePath === ROUTES.state) {
+    return {
+      status: 200,
+      body: {
         ok: true,
         sessionQuery: ctx.get('sessionQuery') !== undefined,
         bindings: Object.keys(readBindings()).length,
         sessions: savedSessionProviders(),
-      })
-    },
-  }), 'context-webchat: state route')
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.messages,
-    handler: async (req, res) => {
-      const sessionId = queryParam(req.url, 'sessionId')
-      // The picker's advanced switch is a per-request choice, so the host
-      // filters rather than shipping the whole log and hiding rows in the UI.
-      const advanced = queryParam(req.url, 'advanced') === '1'
-      json(res, 200, await readSessionMessages(ctx, sessionId, advanced))
-    },
-  }), 'context-webchat: messages route')
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.binding,
-    handler: async (req, res) => {
-      // One route serves read, write and forget, because all three are the same
-      // mapping seen from different sides and splitting them would let the
-      // browser half observe a half-applied state.
-      if (req.method === 'GET') {
-        // Reverse lookup asks "whose conversation is this"; a forward one asks
-        // "which conversations does this Session own", optionally narrowed to
-        // one provider.
-        const reverse = queryParam(req.url, 'conversationId')
-        const providerParam = queryParam(req.url, 'provider') ?? ''
-        if (reverse !== undefined) {
-          const provider = safeProviderId(providerParam)
-          json(res, 200, { ok: true, dshSessionId: findOwner(provider, reverse) ?? null })
-          return
-        }
-        const sessionId = queryParam(req.url, 'sessionId')
-        if (providerParam !== '') {
-          const provider = safeProviderId(providerParam)
-          json(res, 200, { ok: true, provider, conversationId: readBinding(sessionId, provider) ?? null })
-          return
-        }
-        json(res, 200, { ok: true, bindings: readBindingsOf(sessionId) })
-        return
+      },
+    }
+  }
+  if (routePath === ROUTES.messages) {
+    const sessionId = queryParam(source.url, 'sessionId')
+    const advanced = queryParam(source.url, 'advanced') === '1'
+    return { status: 200, body: await readSessionMessages(ctx, sessionId, advanced) }
+  }
+  if (routePath === ROUTES.binding) {
+    if (method === 'GET') {
+      const reverse = queryParam(source.url, 'conversationId')
+      const providerParam = queryParam(source.url, 'provider') ?? ''
+      if (reverse !== undefined) {
+        const provider = safeProviderId(providerParam)
+        return { status: 200, body: { ok: true, dshSessionId: findOwner(provider, reverse) ?? null } }
       }
-      const body = await readJsonBody(req)
-      if (body === null) {
-        json(res, 400, { ok: false, error: 'a JSON body is required' })
-        return
+      const sessionId = queryParam(source.url, 'sessionId')
+      if (providerParam !== '') {
+        const provider = safeProviderId(providerParam)
+        return { status: 200, body: { ok: true, provider, conversationId: readBinding(sessionId, provider) ?? null } }
       }
-      if (body.forget === true) {
-        if (body.provider !== undefined && safeProviderId(body.provider) === '') {
-          json(res, 400, { ok: false, error: 'a valid provider id is required' })
-          return
-        }
-        json(res, 200, {
-          ok: true,
-          removed: deleteBinding(body.dshSessionId, body.provider),
-          conversationId: null,
-        })
-        return
+      return { status: 200, body: { ok: true, bindings: readBindingsOf(sessionId) } }
+    }
+    const body = await readRequestJson(source)
+    if (body === null || Array.isArray(body)) {
+      return { status: 400, body: { ok: false, error: 'a JSON body is required' } }
+    }
+    if (body.forget === true) {
+      if (body.provider !== undefined && safeProviderId(body.provider) === '') {
+        return { status: 400, body: { ok: false, error: 'a valid provider id is required' } }
       }
-      const provider = safeProviderId(body.provider)
-      if (provider === '') {
-        json(res, 400, { ok: false, error: 'a provider id is required' })
-        return
-      }
-      const result = recordBinding(body.dshSessionId, provider, body.conversationId)
-      if (result.status === 'invalid') {
-        json(res, 400, { ok: false, error: 'a session id and a conversation reference are required' })
-        return
-      }
-      if (result.status === 'conflict') {
-        // Another DSH Session already owns this conversation on this provider.
-        // A distinct status (409) lets the browser tell "refused" from the
-        // network failures it retries, and tells the user who owns it.
-        json(res, 409, {
+      return { status: 200, body: { ok: true, removed: deleteBinding(body.dshSessionId, body.provider), conversationId: null } }
+    }
+    const provider = safeProviderId(body.provider)
+    if (provider === '') return { status: 400, body: { ok: false, error: 'a provider id is required' } }
+    const result = recordBinding(body.dshSessionId, provider, body.conversationId)
+    if (result.status === 'invalid') {
+      return { status: 400, body: { ok: false, error: 'a session id and a conversation reference are required' } }
+    }
+    if (result.status === 'conflict') {
+      return {
+        status: 409,
+        body: {
           ok: false,
           status: 'conflict',
           error: 'conflict',
           provider,
           conversationId: result.conversationRef,
           ownerSessionId: result.owner,
-        })
-        return
+        },
       }
-      json(res, 200, {
+    }
+    return {
+      status: 200,
+      body: {
         ok: true,
         status: result.status,
         changed: result.status === 'written',
         provider,
         conversationId: result.conversationRef,
-      })
-    },
-  }), 'context-webchat: binding route')
-
-  // Diagnostics the browser half reports about itself. Read-only in effect: a
-  // GET returns the last snapshot, a POST replaces it. Nothing here is needed
-  // for the plugin to work, which is why it is one small route rather than
-  // anything woven into the rest.
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.diag,
-    handler: async (req, res) => {
-      if (req.method === 'GET') {
-        // `?since=<epochMs>` returns only the events after that mark, so a
-        // deliberately reproduced flicker can be read without the noise of
-        // everything that happened before it.
-        const since = queryParam(req.url, 'since')
-        const cut = since === undefined ? 0 : Number(since)
-        const all = lastDiagnostics === null || !Array.isArray(lastDiagnostics.events)
-          ? []
-          : lastDiagnostics.events
-        json(res, 200, {
+      },
+    }
+  }
+  if (routePath === ROUTES.diag) {
+    if (method === 'GET') {
+      const since = queryParam(source.url, 'since')
+      const cut = since === undefined ? 0 : Number(since)
+      const all = lastDiagnostics === null || !Array.isArray(lastDiagnostics.events)
+        ? []
+        : lastDiagnostics.events
+      return {
+        status: 200,
+        body: {
           ok: true,
           diagnostics: lastDiagnostics,
           recent: Number.isFinite(cut) ? all.filter((event) => event.t > cut) : all,
-        })
-        return
+        },
       }
-      const body = await readJsonBody(req)
-      if (body === null) {
-        json(res, 400, { ok: false, error: 'a JSON body is required' })
-        return
-      }
-      lastDiagnostics = { at: Date.now(), ...body }
-      json(res, 200, { ok: true })
-    },
-  }), 'context-webchat: diagnostics route')
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.sessionRestore,
-    handler: async (req, res) => {
-      const body = req.method === 'POST' ? await readJsonBody(req) : null
-      const provider = safeProviderId(body?.provider ?? queryParam(req.url, 'provider')) || 'deepseek'
-      const saved = loadGuestSession(provider)
-      json(res, 200, {
-        ok: true,
-        provider: provider,
-        storage: saved === null ? [] : saved.storage,
-        cookie: saved === null ? '' : saved.cookie,
-        savedAt: saved === null ? null : saved.savedAt,
-        login: saved === null ? 'unknown' : saved.login,
-        trusted: saved === null ? false : saved.trusted,
-      })
-    },
-  }), 'context-webchat: session restore route')
-
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: ROUTES.sessionSave,
-    handler: async (req, res) => {
-      const body = await readJsonBody(req)
-      if (body === null) {
-        json(res, 400, { ok: false, error: 'a JSON body is required' })
-        return
-      }
-      const provider = safeProviderId(body.provider)
-      if (provider === '') {
-        json(res, 400, { ok: false, error: 'a provider id is required' })
-        return
-      }
+    }
+    const body = await readRequestJson(source)
+    if (body === null || Array.isArray(body)) return { status: 400, body: { ok: false, error: 'a JSON body is required' } }
+  const events = Array.isArray(body.events) ? body.events.slice(-40) : []
+  const cleanDiag = {}
+  for (const key of ['shown', 'hidden', 'mounts', 'flickers']) {
+    if (Number.isFinite(body[key])) cleanDiag[key] = body[key]
+  }
+  lastDiagnostics = { ...cleanDiag, events, at: Date.now() }
+    return { status: 200, body: { ok: true } }
+  }
+  if (routePath === ROUTES.sessionSeal) {
+    const body = await readRequestJson(source)
+    if (body === null || Array.isArray(body)) return { status: 400, body: { ok: false, error: 'a JSON body is required' } }
+    const provider = safeProviderId(body.provider)
+    if (provider === '') return { status: 400, body: { ok: false, error: 'a provider id is required' } }
+    try {
       const snapshot = saveGuestSession(body.storage, body.cookie, provider, {
         login: body.login,
         siteUrl: body.siteUrl,
         userAgent: body.userAgent,
       })
-      json(res, 200, {
-        ok: true,
-        provider,
-        storage: snapshot.storage.length,
-        cookie: snapshot.cookie !== '',
-        kept: snapshot.kept === true,
-        login: snapshot.login,
-        trusted: snapshot.trusted === true,
+      // Returns counts and flags only — never returns token/cookie strings.
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          provider,
+          storage: snapshot.storage.length,
+          cookie: snapshot.cookie !== '',
+          kept: snapshot.kept === true,
+          login: snapshot.login,
+          trusted: snapshot.trusted === true,
+        },
+      }
+    } catch (error) {
+      return { status: 503, body: { ok: false, provider, error: 'OS credential store unavailable: ' + messageOf(error) } }
+    }
+  }
+  if (routePath === ROUTES.sessionUnseal) {
+    const body = await readRequestJson(source)
+    const provider = safeProviderId(body?.provider ?? queryParam(source.url, 'provider'))
+    if (provider === '') return { status: 400, body: { ok: false, error: 'a valid provider id is required' } }
+    const saved = loadGuestSession(provider)
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      provider,
+      storage: saved === null ? [] : saved.storage,
+      cookie: saved === null ? '' : saved.cookie,
+      siteUrl: saved?.siteUrl ?? '',
+      savedAt: saved === null ? null : saved.savedAt,
+      login: saved === null ? 'unknown' : saved.login,
+      trusted: saved === null ? false : saved.trusted,
+      },
+    }
+  }
+  return { status: 404, body: { ok: false, error: 'not found' } }
+}
+
+/** Whether a route requires the per-process route token header. */
+export function routeNeedsToken(path) {
+  return path === ROUTES.binding || path === ROUTES.diag || path === ROUTES.sessionSeal || path === ROUTES.sessionUnseal
+}
+
+/** Mount on `connection.fetch` (inherits DSH's `/api` Host/Origin fence and cookie auth). */
+function mountOnConnectionFetch(ctx, connection, disposers) {
+  for (const path of HTTP_ROUTES) {
+    disposers.push(connection.fetch.register({
+      path,
+      methods: ROUTE_METHODS[path] ?? ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const rejection = routeRejectionStatus(ctx, request, {
+            write: request.method !== 'GET',
+            tokenRequired: routeNeedsToken(path),
+          })
+          if (rejection !== undefined) {
+            return fetchJson({ ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }, rejection)
+          }
+          const allowed = ROUTE_METHODS[path] ?? ['POST']
+          if (!allowed.includes(requestMethod(request))) {
+            return fetchJson({ ok: false, error: 'method not allowed' }, 405, { allow: allowed.join(', ') })
+          }
+          const result = await handleAdmitted(ctx, path, request)
+          return fetchJson(result.body, result.status)
+        } catch (error) {
+          return fetchJson({ ok: false, error: messageOf(error) }, 500)
+        }
+      },
+    }))
+  }
+}
+
+/**
+ * Mount on `webServer.register` only when `connection.fetch` is unavailable.
+ *
+ * Exact `/api/...` routes shadow DSH's `/api` prefix route (`match()` checks the
+ * exact table first), so every handler runs `routeRejectionStatus` itself and
+ * fails closed (503) when `connection` is missing.
+ */
+function mountOnWebServer(ctx, disposers) {
+  for (const path of HTTP_ROUTES) {
+    disposers.push(ctx.webServer.register({
+      kind: 'exact',
+      path,
+      handler: async (req, res) => {
+        try {
+          const rejection = routeRejectionStatus(ctx, req, {
+            write: (req.method ?? 'GET') !== 'GET',
+            tokenRequired: routeNeedsToken(path),
+          })
+          if (rejection !== undefined) {
+            json(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' })
+            return
+          }
+          const allowed = ROUTE_METHODS[path] ?? ['POST']
+          if (!allowed.includes(requestMethod(req))) {
+            res.setHeader?.('allow', allowed.join(', '))
+            json(res, 405, { ok: false, error: 'method not allowed' })
+            return
+          }
+          const result = await handleAdmitted(ctx, path, req)
+          json(res, result.status, result.body)
+        } catch (error) {
+          json(res, 500, { ok: false, error: messageOf(error) })
+        }
+      },
+    }))
+  }
+}
+
+/**
+ * Register this plugin's routes.
+ *
+ * Never registers `session/restore` or `session/save`. Guest login material
+ * lives in the renderer; the Host only seals/unseals it with OS credential
+ * protection for persistence across restarts. Migration of legacy plaintext
+ * snapshots to v4 ciphertext runs immediately on apply.
+ * @param ctx - Host context carrying `webServer` (and optionally `connection`).
+ */
+export function apply(ctx) {
+  currentRouteToken()
+  try {
+    migratePlaintextSessions()
+  } catch {
+    // Migration is best-effort on boot; individual reads still upgrade or skip.
+  }
+
+  let disposers = []
+  let fetchMounted = false
+  let torn = false
+
+  const disposeCurrent = () => {
+    for (const dispose of disposers.splice(0).reverse()) {
+      try {
+        dispose?.()
+      } catch {
+        // Disposer already ran.
+      }
+    }
+  }
+
+  const upgradeToConnectionFetch = () => {
+    if (torn || fetchMounted) return
+    const connection = ctx.get?.('connection', false) ?? null
+    if (connection?.fetch === undefined || typeof connection.fetch.register !== 'function') return
+    // Same synchronous tick: drop the shadowing exact routes before mounting
+    // the Fetch routes under DSH's authenticated `/api` prefix handler.
+    disposeCurrent()
+    mountOnConnectionFetch(ctx, connection, disposers)
+    fetchMounted = true
+  }
+
+  const initialConnection = ctx.get?.('connection', false) ?? null
+  if (initialConnection?.fetch !== undefined && typeof initialConnection.fetch.register === 'function') {
+    mountOnConnectionFetch(ctx, initialConnection, disposers)
+    fetchMounted = true
+  } else {
+    mountOnWebServer(ctx, disposers)
+  }
+
+  ctx.effect(() => {
+    upgradeToConnectionFetch()
+    return () => {
+      torn = true
+      disposeCurrent()
+    }
+  }, 'context-webchat: HTTP routes')
+
+  // `connection` may be published after this plugin loads. Prefer Cordis's
+  // late-binding `ctx.inject(['connection'], scope => ...)`: it runs a child
+  // fiber once `connection` is active and disposes it (plus its `connection.fetch`
+  // routes) automatically when either `connection` or this plugin unloads.
+  // Test harnesses with a plain `(names, cb)` stub have no `scope.get`, so fall
+  // back to `upgradeToConnectionFetch` for those.
+  if (typeof ctx.inject === 'function') {
+    try {
+      const fiber = ctx.inject(['connection'], (scope) => {
+        const target = scope?.get?.('connection', false) ?? ctx.get?.('connection', false) ?? null
+        if (target === null) return undefined
+        if (typeof scope?.get !== 'function') {
+          upgradeToConnectionFetch()
+          return undefined
+        }
+        if (torn || fetchMounted) return undefined
+        // Mount on `connection.fetch` via the scope's effects so disposal of
+        // this injected fiber cleans up its routes automatically.
+        const childDisposers = []
+        // Mount Fetch routes on `scope.effect` so Cordis cleans them up even if
+        // an exception occurs partway through registration, then remove our
+        // shadowing `webServer` exact routes.
+        for (const path of HTTP_ROUTES) {
+          const registerOne = () => target.fetch.register({
+              path,
+              methods: ROUTE_METHODS[path] ?? ['POST'],
+              requestBody: 'buffered',
+              fetch: async (request) => {
+                try {
+                  const rejection = routeRejectionStatus(scope, request, {
+                    write: request.method !== 'GET',
+                    tokenRequired: routeNeedsToken(path),
+                  })
+                  if (rejection !== undefined) {
+                    return fetchJson({ ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }, rejection)
+                  }
+                  const allowed = ROUTE_METHODS[path] ?? ['POST']
+                  if (!allowed.includes(requestMethod(request))) {
+                    return fetchJson({ ok: false, error: 'method not allowed' }, 405, { allow: allowed.join(', ') })
+                  }
+                  const result = await handleAdmitted(scope, path, request)
+                  return fetchJson(result.body, result.status)
+                } catch (error) {
+                  return fetchJson({ ok: false, error: messageOf(error) }, 500)
+                }
+              },
+            })
+          if (typeof scope.effect === 'function') {
+            scope.effect(registerOne, `context-webchat: fetch route ${path}`)
+          } else {
+            childDisposers.push(registerOne())
+          }
+        }
+        disposeCurrent()
+        fetchMounted = true
+        return () => {
+          for (const d of childDisposers.splice(0).reverse()) d()
+          fetchMounted = false
+          if (torn) return
+          // Connection went away: remount fenced webServer routes which fail closed.
+          // When Cordis runs `scope.effect` disposers, it runs child effects before
+          // this callback returns, so `connection.fetch` registrations are already gone.
+          mountOnWebServer(ctx, disposers)
+        }
       })
-    },
-  }), 'context-webchat: session save route')
+      if (fiber !== null && typeof fiber.then === 'function') {
+        fiber.then(undefined, () => { /* connection never became available; fallback stays fenced */ })
+      }
+    } catch {
+      // Fallback webServer routes (fenced + fail-closed without connection) remain active.
+    }
+  }
 }

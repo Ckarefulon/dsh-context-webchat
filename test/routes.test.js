@@ -5,53 +5,86 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { after, before, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { apply, clearMessageCache, ROUTES, setStateDir } from '../src/index.js'
+import {
+  apply,
+  clearMessageCache,
+  currentRouteToken,
+  HTTP_ROUTES,
+  ROUTES,
+  ROUTE_TOKEN_HEADER,
+  setCredentialCipher,
+  setStateDir,
+} from '../src/index.js'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 let sandbox = ''
 
 before(() => {
-  sandbox = mkdtempSync(join(tmpdir(), 'dsh-dswc-routes-'))
+  const base = process.env.DSH_TEST_TMPDIR ?? tmpdir()
+  mkdirSync(base, { recursive: true })
+  try {
+    sandbox = mkdtempSync(join(base, 'dsh-dswc-routes-'))
+  } catch {
+    const fallback = join(root, '.test-tmp')
+    mkdirSync(fallback, { recursive: true })
+    sandbox = mkdtempSync(join(fallback, 'dsh-dswc-routes-'))
+  }
   setStateDir(sandbox)
+  const prefix = 'test-seal:'
+  setCredentialCipher({
+    scheme: 'test-in-memory-v1',
+    seal: (text) => prefix + Buffer.from(text, 'utf8').toString('base64'),
+    open: (data) => Buffer.from(data.slice(prefix.length), 'base64').toString('utf8'),
+  })
 })
 
 after(() => {
+  setCredentialCipher(null)
   rmSync(sandbox, { recursive: true, force: true })
 })
 
 /**
  * Build a stub host context and run `apply`, collecting the routes.
+ * By default a passing `connection` is provided and `call` sends loopback Host
+ * headers plus the per-process token (like the authenticated browser panel).
+ * Pass `options.authenticated: false` to test the unauthenticated boundary.
  * @param sessionQuery - optional `sessionQuery` service.
  * @param sessionPersistence - optional `sessionPersistence` service (`stat`).
  * @param sessions - optional `sessions` service (`get`).
+ * @param connection - optional `connection` service; pass `null` to omit it.
  * @returns `{ routes, call }`.
  */
-function hostWith(sessionQuery, sessionPersistence, sessions) {
+function hostWith(sessionQuery, sessionPersistence, sessions, connection = undefined) {
   const routes = new Map()
+  const conn = connection === undefined
+    ? { admit: () => ({ peer: { id: 'test-owner' } }) }
+    : connection
   const ctx = {
-    get: (service) => {
+    get: (service, strict = true) => {
       if (service === 'sessionQuery') return sessionQuery
       if (service === 'sessionPersistence') return sessionPersistence
       if (service === 'sessions') return sessions
+      if (service === 'connection') return conn ?? undefined
+      void strict
       return undefined
     },
     webServer: {
       register: (route) => {
         routes.set(route.path, route)
-        return () => {}
+        return () => { if (routes.get(route.path) === route) routes.delete(route.path) }
       },
     },
     effect: (fn) => {
-      fn()
-      return () => {}
+      const d = fn()
+      return () => d?.()
     },
   }
   apply(ctx)
@@ -60,7 +93,7 @@ function hostWith(sessionQuery, sessionPersistence, sessions) {
     /**
      * Invoke one route.
      * @param path - the registered path.
-     * @param options - `{ method, body, query }`.
+     * @param options - `{ method, body, query, headers, authenticated, token }`.
      * @returns `{ status, body }`.
      */
     async call(path, options = {}) {
@@ -71,13 +104,23 @@ function hostWith(sessionQuery, sessionPersistence, sessions) {
       const req = Readable.from(payload === null ? [] : [Buffer.from(payload)])
       req.method = options.method ?? 'GET'
       req.url = `${path}${query}`
-      req.headers = { 'content-type': 'application/json' }
+      const authenticated = options.authenticated !== false
+      req.headers = {
+        'content-type': 'application/json',
+        host: '127.0.0.1:3277',
+        ...(options.headers ?? {}),
+      }
+      if (options.token !== null && (req.method !== 'GET' || options.token !== undefined)) {
+        req.headers[ROUTE_TOKEN_HEADER] = options.token ?? currentRouteToken()
+      }
+      // For non-GET with token === null, omit the header intentionally.
       let status = 0
       let text = ''
       const res = {
         writeHead: (code) => {
           status = code
         },
+        setHeader: () => {},
         end: (chunk) => {
           text = chunk ?? ''
         },
@@ -112,11 +155,13 @@ describe('registered routes', () => {
     const { routes } = hostWith(undefined)
     assert.deepEqual(
       [...routes.keys()].sort(),
-      Object.values(ROUTES).sort(),
+      [...HTTP_ROUTES].sort(),
     )
+    assert.ok(!routes.has('/api/dsh-context-webchat/session/restore'), 'session/restore must not exist')
+    assert.ok(!routes.has('/api/dsh-context-webchat/session/save'), 'session/save must not exist')
   })
 
-  it('registers every route as an exact path', () => {
+  it('registers every route as an exact path on the webServer fallback', () => {
     const { routes } = hostWith(undefined)
     for (const route of routes.values()) assert.equal(route.kind, 'exact')
   })
@@ -592,16 +637,18 @@ describe('diagnostics route', () => {
 describe('session snapshot routes', () => {
   it('saves and restores the guest login state per provider', async () => {
     const host = hostWith(undefined)
-    const saved = await host.call(ROUTES.sessionSave, {
+    const saved = await host.call(ROUTES.sessionSeal, {
       method: 'POST',
-      body: { provider: 'glm-cn', storage: [['userToken', 'tok']], cookie: 'sid=1' },
+      body: { provider: 'glm-cn', storage: [['userToken', 'tok']], cookie: 'sid=1', login: 'account' },
     })
     assert.equal(saved.status, 200)
     assert.equal(saved.body.provider, 'glm-cn')
     assert.equal(saved.body.storage, 1)
     assert.equal(saved.body.cookie, true)
+    assert.equal(saved.body.storage, 1, 'session/seal returns counts only, never token strings')
+    assert.equal(JSON.stringify(saved.body).includes('tok'), false)
 
-    const restored = await host.call(ROUTES.sessionRestore, {
+    const restored = await host.call(ROUTES.sessionUnseal, {
       method: 'POST',
       body: { provider: 'glm-cn' },
     })
@@ -609,7 +656,7 @@ describe('session snapshot routes', () => {
     assert.equal(restored.body.cookie, 'sid=1')
 
     // A different site has its own, empty snapshot.
-    const other = await host.call(ROUTES.sessionRestore, {
+    const other = await host.call(ROUTES.sessionUnseal, {
       method: 'POST',
       body: { provider: 'deepseek' },
     })
@@ -619,13 +666,13 @@ describe('session snapshot routes', () => {
 
   it('rejects a body-less save', async () => {
     const host = hostWith(undefined)
-    const { status } = await host.call(ROUTES.sessionSave, { method: 'POST' })
+    const { status } = await host.call(ROUTES.sessionSeal, { method: 'POST' })
     assert.equal(status, 400)
   })
 
   it('rejects a save without a provider', async () => {
     const host = hostWith(undefined)
-    const { status, body } = await host.call(ROUTES.sessionSave, {
+    const { status, body } = await host.call(ROUTES.sessionSeal, {
       method: 'POST',
       body: { storage: [], cookie: '' },
     })

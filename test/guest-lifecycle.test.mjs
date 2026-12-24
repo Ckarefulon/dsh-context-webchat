@@ -137,7 +137,10 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
   const fetchStub = async (url, init = {}) => {
     const u = String(url)
     const method = init.method ?? 'GET'
-    calls.push({ url: u, method, body: init.body === undefined ? undefined : JSON.parse(init.body) })
+    if (u.includes('/bootstrap')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, token: 'test-route-token' }) }
+    }
+    calls.push({ url: u, method, body: init.body === undefined ? undefined : JSON.parse(init.body), headers: init.headers })
     const jsonResponse = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
     if (u.includes('/binding')) {
       const parsed = new URL(u, 'http://x')
@@ -169,14 +172,14 @@ async function boot({ bindings = {}, allBindings = {}, snapshot = {}, sessions =
       stored[session] = { ...(stored[session] ?? {}), [body.provider]: ref }
       return jsonResponse({ ok: true, status: unchanged ? 'unchanged' : 'written', changed: !unchanged, conversationId: ref })
     }
-    if (u.includes('/session/restore')) {
+    if (u.includes('/session/unseal')) {
       const body = JSON.parse(init.body)
       const saved = snapshot[body.provider]
       return jsonResponse(saved === undefined
         ? { ok: true, provider: body.provider, storage: [], cookie: '', login: 'unknown', trusted: false }
         : { ok: true, provider: body.provider, ...saved })
     }
-    if (u.includes('/session/save')) {
+    if (u.includes('/session/seal')) {
       const body = JSON.parse(init.body)
       calls.push({ url: u, method, body, saved: true })
       return jsonResponse({ ok: true, provider: body.provider, login: body.login, kept: false, storage: body.storage.length, cookie: body.cookie !== '' })
@@ -432,9 +435,9 @@ test('a GLM guest session is reported as anonymous, not as signed in', { skip },
     // Save fires after the page is seen; the probe must have read isGuest true.
     el.emit('did-finish-load')
     await flush(h.act, 100)
-    const saves = h.calls.filter((c) => c.url && c.url.includes('/session/save') && c.body && !c.saved)
+    const saves = h.calls.filter((c) => c.url && c.url.includes('/session/seal') && c.body && !c.saved)
     assert.ok(saves.length >= 0)
-    const saveBodies = h.calls.filter((c) => c.url.includes('/session/save')).map((c) => c.body)
+    const saveBodies = h.calls.filter((c) => c.url.includes('/session/seal') && !c.saved).map((c) => c.body)
     assert.ok(saveBodies.some((b) => b.login === 'anonymous'), 'guest probe did not mark the snapshot anonymous: ' + JSON.stringify(saveBodies) + ' calls=' + JSON.stringify(h.calls.map((c) => [c.url, c.method])) + ' scripts=' + JSON.stringify(el.scripts.map((x) => x.slice(0, 40))))
     // The DOM must not say the user is signed in.
     const notice = h.mounts['s-a'].node.querySelector('[data-login]')
@@ -524,7 +527,7 @@ test('a token-only site with an explicit is_guest JWT is shown as anonymous even
     await h.act(async () => { el.emit('dom-ready') })
     await h.act(async () => { el.loadURL('https://chatglm.cn/chat/group/guest-view'); el.emit('did-finish-load') })
     await flush(h.act, 150)
-    const saves = h.calls.filter((c) => c.url.includes('/session/save')).map((c) => c.body.login)
+    const saves = h.calls.filter((c) => c.url.includes('/session/seal') && !c.saved).map((c) => c.body.login)
     assert.ok(saves.includes('anonymous'), 'expected anonymous save, got ' + JSON.stringify(saves))
     const notice = h.mounts['s-a'].node.querySelector('[data-login]')
     assert.ok(notice !== null && notice.getAttribute('data-login') === 'anonymous', 'UI did not disclose anonymous state: ' + h.mounts['s-a'].node.textContent.slice(0, 200))

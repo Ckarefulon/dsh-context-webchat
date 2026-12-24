@@ -639,8 +639,10 @@ describe('desktop guest channel', () => {
   it('snapshots the guest login state to the host', () => {
     assert.ok(bundle.includes('localStorage'))
     assert.ok(bundle.includes('document.cookie'))
-    assert.ok(bundle.includes('sessionRestore'))
-    assert.ok(bundle.includes('sessionSave'))
+    assert.ok(bundle.includes('sessionUnseal'))
+    assert.ok(bundle.includes('sessionSeal'))
+    assert.ok(!bundle.includes("'/api/dsh-context-webchat/session/restore'"), 'removed restore route must not be declared')
+    assert.ok(!bundle.includes("'/api/dsh-context-webchat/session/save'"), 'removed save route must not be declared')
   })
 
   it('never parks the guest from an effect that can re-run on guest state', () => {
