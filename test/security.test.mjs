@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   apply,
+  connectionAdmission,
   currentRouteToken,
   HTTP_ROUTES,
   loadGuestSession,
@@ -430,6 +431,47 @@ describe('issue #1: HTTP credential routes and unauthenticated boundary', () => 
     onInject?.()
     assert.equal(webRoutes.size, 0, 'webServer exact routes must be disposed when connection.fetch mounts')
     assert.equal(fetchRoutes.size, HTTP_ROUTES.length)
+  })
+
+  it('unwraps a Cordis traceable connection proxy before calling admit', () => {
+    // Real DSH hands ctx.get('connection') back as a traceable proxy bound to
+    // the caller's scope. HostConnectionService.admit() reads its own
+    // `this.authentication`, which Cordis only exposes to fibers that injected
+    // `connection.authentication`; this plugin deliberately does not declare
+    // it, so admit() through the bound proxy throws and used to turn every
+    // request into a 503 `forbidden`. connectionAdmission must unwrap to the
+    // original service so the method runs against the service's own scope.
+    const original = Symbol.for('cordis.original')
+    const peer = { id: 'owner-peer', principal: { kind: 'owner' }, signal: new AbortController().signal }
+    const underlying = {
+      admit(request) {
+        // The real service reads `this.authentication`; the proxy-bound call
+        // would throw here, the unwrapped call must see the registry.
+        if (!this.authentication) throw new Error('cannot get property "connection.authentication" without inject')
+        return request.headers.get('cookie') === 'valid' ? { peer } : { rejection: 401 }
+      },
+      authentication: { providers: ['token'] },
+    }
+    const boundProxy = new Proxy(underlying, {
+      get(target, prop, receiver) {
+        if (prop === original) return target
+        if (prop === 'admit') return function (request) {
+          // Simulate the caller-scope shadow: `this.authentication` is not visible here.
+          return target.admit.call({ admit: target.admit, authentication: undefined }, request)
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const ctx = { get: (name) => (name === 'connection' ? boundProxy : undefined) }
+    const admitted = connectionAdmission(ctx, new Request('http://x.invalid/', { headers: { cookie: 'valid' } }))
+    assert.equal(admitted.status, undefined)
+    assert.equal(admitted.peer, peer)
+    const rejected = connectionAdmission(ctx, new Request('http://x.invalid/', { headers: { cookie: 'bad' } }))
+    assert.equal(rejected.status, 401)
+
+    // A throwing admit still fails closed as 503 when there is nothing to unwrap.
+    const brokenCtx = { get: (name) => (name === 'connection' ? { admit: () => { throw new Error('cannot get property "connection.authentication" without inject') } } : undefined) }
+    assert.equal(connectionAdmission(brokenCtx, new Request('http://x.invalid/', { headers: { cookie: 'valid' } })).status, 503)
   })
 })
 
