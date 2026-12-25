@@ -68,7 +68,13 @@ beforeEach(() => {
   }
   sandbox = makeSandbox('case')
   setStateDir(sandbox)
-  setCredentialCipher(null)
+  // Default every test to the in-memory cipher. Tests that need the real OS
+  // credential store opt out explicitly (the Windows DPAPI round-trip below
+  // calls setCredentialCipher(null)); everything else must not depend on a
+  // keyring being installed on the runner — GitHub's ubuntu-latest has no
+  // `secret-tool`, and the route-boundary tests only seed a snapshot to prove
+  // no route leaks it.
+  testCipher()
 })
 
 after(() => {
