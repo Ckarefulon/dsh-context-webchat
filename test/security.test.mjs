@@ -8,7 +8,9 @@
  *   2. Every route rejects requests without a DSH browser session (401/403),
  *      and fails closed when `connection` itself is absent.
  *   3. Cross-site Origin, Sec-Fetch-Site: cross-site, DNS-rebinding Host and
- *      non-loopback peer addresses are refused (403).
+ *      non-loopback peers claiming a loopback Host are refused (403), while
+ *      authorities DSH trusts (connection.trustedHosts, e.g. Tailscale Serve)
+ *      still reach the routes and stay behind DSH admission + write tokens.
  *   4. Writes require POST plus the per-process random route token.
  *   5. `connection.fetch` is used when available (never shadowing `/api` with
  *      unadmitted `webServer` exact routes), including when `connection`
@@ -117,12 +119,14 @@ function makeConnection(overrides = {}) {
 }
 
 /** Stub ctx whose routes are mounted either on `connection.fetch` or on `webServer`. */
-function setupHost({ withConnection = true, connectionFetch = true } = {}) {
+function setupHost({ withConnection = true, connectionFetch = true, trustedHosts = [], admit } = {}) {
   const webRoutes = new Map()
   let lateConnectionInject = null
-  const { connection, fetchRoutes } = makeConnection(
-    connectionFetch ? {} : { fetch: undefined },
-  )
+  const { connection, fetchRoutes } = makeConnection({
+    ...(connectionFetch ? {} : { fetch: undefined }),
+    trustedHosts,
+    ...(admit === undefined ? {} : { admit }),
+  })
 
   const ctx = {
     webServer: {
@@ -309,10 +313,63 @@ describe('issue #1: HTTP credential routes and unauthenticated boundary', () => 
         assert.equal(res.status, 403, `${path} with ${JSON.stringify(headers)} returned ${res.status}`)
       }
     }
-    // Non-loopback socket peer (fallback carrier) is refused too.
+    // Non-loopback socket peer claiming a loopback Host (fallback carrier) is refused too.
     const legacy = setupHost({ withConnection: false })
     const res = await legacy.call(ROUTES.bootstrap, { remoteAddress: '192.168.1.50' })
     assert.ok(res.status === 403 || res.status === 503)
+  })
+
+  it('admits a non-loopback authority that DSH trusts, without admitting untrusted hosts', async () => {
+    const authority = 'ckarefulon.beardie-tet.ts.net:7259'
+    const host = setupHost({
+      trustedHosts: [authority],
+      admit: (req) => req.headers.get('cookie') === 'dsh-auth-tailnet=valid'
+        ? { peer: { principal: { kind: 'owner' } } }
+        : { rejection: 401 },
+    })
+    const remoteHeaders = {
+      host: authority,
+      origin: `https://${authority}`,
+      'sec-fetch-site': 'same-origin',
+      cookie: 'dsh-auth-tailnet=valid',
+    }
+
+    // Tailscale Serve / another device: Host is the tailnet authority that
+    // dsh-tailscale-remote pushed into connection.trustedHosts, not loopback.
+    const remote = await host.call(ROUTES.messages, { query: 'sessionId=s1', headers: remoteHeaders })
+    assert.equal(remote.status, 200, 'a DSH-trusted remote authority must reach the route')
+    assert.equal(remote.body.ok, true)
+
+    // The trusted authority still requires DSH admission and the write token.
+    const { cookie: _cookie, ...withoutCookie } = remoteHeaders
+    const anonymous = await host.call(ROUTES.messages, {
+      query: 'sessionId=s1', authenticated: false, headers: withoutCookie,
+    })
+    assert.equal(anonymous.status, 401)
+    const write = await host.call(ROUTES.binding, {
+      method: 'POST', token: null, headers: remoteHeaders,
+      body: { dshSessionId: 's1', provider: 'deepseek', conversationId: 'x' },
+    })
+    assert.equal(write.status, 403)
+
+    // Cross-site Origin / Fetch metadata is refused even on a trusted authority.
+    for (const hostile of [
+      { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      { origin: 'https://evil.example' },
+      { 'sec-fetch-site': 'cross-site' },
+    ]) {
+      const res = await host.call(ROUTES.messages, {
+        query: 'sessionId=s1', headers: { ...remoteHeaders, ...hostile },
+      })
+      assert.equal(res.status, 403, `trusted authority with ${JSON.stringify(hostile)} should be 403`)
+    }
+
+    // An authority DSH does not trust is refused even with a valid credential.
+    const untrusted = await host.call(ROUTES.messages, {
+      query: 'sessionId=s1',
+      headers: { ...remoteHeaders, host: 'evil.example', origin: 'http://evil.example' },
+    })
+    assert.equal(untrusted.status, 403)
   })
 
   it('requires POST and the per-process route token for writes and session unseal', async () => {

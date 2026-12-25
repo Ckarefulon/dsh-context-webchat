@@ -283,8 +283,12 @@ on screen, so it is offered by default.
 browser-session cookie authentication, never shadowing `/api` with an unadmitted
 `webServer` exact route), and additionally check:
 
-- loopback `Host`, matching `Origin` when present, and `Sec-Fetch-Site` not
-  `cross-site` on every request;
+- Host must be loopback, the listener's own bind address, or an authority in
+  DSH's `connection.trustedHosts` (for example the Tailscale Serve authority
+  registered by `dsh-tailscale-remote`); `Origin` must match when present and
+  `Sec-Fetch-Site` must not be `cross-site`. A non-loopback socket peer is only
+  refused when the Host was accepted merely as a loopback name — remote access
+  that DSH itself admits (such as the Tailscale copy mode below) keeps working;
 - DSH `connection.admit()` / `requestRejection()` on every request — failing
   closed (503/401/403) when `connection` is missing;
 - a per-process random `x-dsh-context-webchat-token` (issued only by the
